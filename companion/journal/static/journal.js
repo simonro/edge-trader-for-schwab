@@ -208,7 +208,7 @@
   hb.className = "only-main jr-hb";
   hb.innerHTML = `<button type="button" class="btn sm ghost" id="jr-open">Journal <span class="dot" id="jr-dot"></span></button>
     <button type="button" class="btn sm" id="jr-sync" style="display:none" title="Preview: your fills and notes go to the journal, which shows what it would add and change; nothing is written until you click Apply">Sync</button>`;
-  const anchor = document.querySelector("header > span.only-main");
+  const anchor = document.querySelector("header .wgrp") || document.querySelector("header > span.only-main");
   anchor ? anchor.before(hb) : document.querySelector("header").appendChild(hb);
   function paintHeader() {
     const s = J.status, on = !!s?.configured;

@@ -53,6 +53,9 @@ create table if not exists auto_be_orders (
 create table if not exists companion_stops (symbol text, stop text, order_id integer, created text);
 create table if not exists ticket_r_stop (ticket_id text primary key, stop text, created text);
 create table if not exists r_resets (symbol text, side text, opened text, entry real, stop real, created text);
+create table if not exists watch_alerts (
+    id integer primary key autoincrement, at real, key text, rule text, symbol text, text text,
+    price real, level real, source text, delivery text);
 create index if not exists ix_tx_time on transactions(time);
 create index if not exists ix_quotes on quotes(symbol, seen_at);
 """
@@ -147,6 +150,35 @@ class Store:
         with self._lock:
             cur = self._con.execute("select created, kind, symbol, order_id, status, detail from actions "
                                     "where created >= ? order by created", (iso_utc,))
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    # ---- watch alerts (companion/watch): a log of what fired; nothing here is an order ----
+
+    def log_watch_alert(self, a: dict) -> int:
+        with self._lock, self._con:
+            cur = self._con.execute(
+                "insert into watch_alerts (at, key, rule, symbol, text, price, level, source, delivery) "
+                "values (?,?,?,?,?,?,?,?,?)",
+                (a["at"], a["key"], a["rule"], a["symbol"], a["text"], a["price"], a["level"], a["source"], None))
+            return cur.lastrowid
+
+    def set_watch_delivery(self, alert_id: int, status: str) -> None:
+        with self._lock, self._con:
+            self._con.execute("update watch_alerts set delivery=? where id=?", (status[:200], alert_id))
+
+    def watch_fired(self, since: float) -> dict[str, float]:
+        """"position key|rule" -> when it last fired (epoch seconds)."""
+        with self._lock:
+            rows = self._con.execute("select key, rule, max(at) from watch_alerts where at>=? group by key, rule",
+                                     (since,)).fetchall()
+        return {f"{k}|{r}": t for k, r, t in rows}
+
+    def watch_alerts_recent(self, n: int, since: float) -> list[dict]:
+        """Newest first."""
+        with self._lock:
+            cur = self._con.execute("select id, at, key, rule, symbol, text, price, level, source, delivery "
+                                    "from watch_alerts where at>=? order by id desc limit ?", (since, n))
             cols = [c[0] for c in cur.description]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 

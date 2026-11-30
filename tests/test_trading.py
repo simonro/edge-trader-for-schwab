@@ -2417,3 +2417,142 @@ def test_an_entry_edited_in_thinkorswim_stays_the_tickets(trader):
     new = {**_tree(556, entered=_now_utc(-2)), "status": "WORKING", "tag": "API_TOS:TRADE_ALL"}
     rows = trader.brackets([old, new], [], {}, True)
     assert [r["ticket_id"] for r in rows] == ["ticket-0001"]
+
+
+# ---- Ask / Bid price offsets and hotkey prefs (v1.6.0) ------------------------------------------
+
+def test_partial_offset_is_added_to_the_literal_bid_or_ask(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    monkeypatch.setattr(trader, "quote", lambda s, max_age=0: {"bid": 906.10, "ask": 906.30, "mark": 906.2})
+    trader._client = Broker([_mu_oco()], fill_limits=True)          # short: covers are buys
+    r = trader.take_partial("MXR", 0.5, None, [], set(), mode="ask", offset="0.05")
+    assert trader._client.placed[0]["price"] == "906.35" and "at the ask +0.05" in r["message"], r
+    trader._client = Broker([_mu_oco()], fill_limits=True)
+    trader.take_partial("MXR", 0.5, None, [], set(), mode="bid", offset=-0.1)
+    assert trader._client.placed[0]["price"] == "906.00"
+    trader._client = Broker([_mu_oco()], fill_limits=True)           # mid ignores it
+    trader.take_partial("MXR", 0.5, None, [], set(), mode="mid", offset="0.05")
+    assert trader._client.placed[0]["price"] == "906.20"
+
+
+def test_partial_with_a_bad_offset_sends_nothing(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    monkeypatch.setattr(trader, "quote", lambda s, max_age=0: {"bid": 906.10, "ask": 906.30, "mark": 906.2})
+    for bad in ("abc", "1.5", "0.005", "nan"):
+        trader._client = Broker([_mu_oco()], fill_limits=True)
+        r = trader.take_partial("MXR", 0.5, None, [], set(), mode="ask", offset=bad)
+        assert not r["ok"] and "Nothing was sent" in r["error"] and trader._client.placed == [], (bad, r)
+    # a full-size "partial" becomes a Close: a bad offset is still refused first
+    trader._client = Broker([_mu_oco()], fill_limits=True)
+    r = trader.take_partial("MXR", 1.0, None, [], set(), mode="ask", offset="abc")
+    assert not r["ok"] and trader._client.placed == []
+
+
+def test_partial_offset_without_a_quote_does_not_fall_back_to_market(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    monkeypatch.setattr(trader, "quote", lambda s, max_age=0: {"bid": 0, "ask": 0})
+    trader._client = Broker([_mu_oco()], fill_limits=True)
+    r = trader.take_partial("MXR", 0.5, None, [], set(), mode="ask", offset="0.05")
+    assert not r["ok"] and "No ask quote" in r["error"] and trader._client.placed == []
+    assert not r.get("unresolved_close")
+
+
+def test_add_offset_prices_the_add_and_a_bad_one_is_refused(trader, monkeypatch):
+    b = _add_broker(trader, monkeypatch)
+    b.fill_limits = True
+    r = trader.add_shares("MXR", 50, "ask", "price", [], set(), "2099-01-01T14:00:00+00:00", offset="0.05")
+    assert r["ok"], r
+    assert b.placed[0]["orderType"] == "LIMIT" and b.placed[0]["price"] == "906.65"
+    b = _add_broker(trader, monkeypatch)
+    r = trader.add_shares("MXR", 50, "bid", "price", [], set(), "2099-01-01T14:00:00+00:00", offset="2")
+    assert not r["ok"] and "Nothing was sent" in r["error"] and b.placed == []
+
+
+def test_ticket_plan_carries_the_offset(trader):
+    q = {"bid": 338.70, "ask": 338.80}
+    req = {"symbol": "BRVO", "side": "LONG", "stop": "336.00", "risk": 500, "r": 2, "entry": "ask", "entry_offset": "0.05"}
+    p = trader.make_plan(req, q=q)
+    assert p.ok and p.limit == Decimal("338.85")
+    assert trader.make_plan({**req, "entry_offset": "0.005"}, q=q).ok is False
+
+
+def test_prefs_validate_offsets_and_drop_old_hotkeys(monkeypatch):
+    from fastapi.testclient import TestClient
+    from companion import app as appmod
+
+    class Mem:
+        def __init__(self): self.d = {}
+        def get_setting(self, k, default=None): return self.d.get(k, default)
+        def set_setting(self, k, v): self.d[k] = v
+    monkeypatch.setattr(appmod.trader, "store", Mem())
+    c = TestClient(appmod.app, base_url="http://127.0.0.1:8770")
+    h = {"X-Companion": "1", "Origin": "http://127.0.0.1:8770"}
+    post = lambda body: c.post("/api/ui/prefs", json=body, headers=h).status_code
+    # Main-page shortcuts are gone: their old prefs are ignored and dropped on the next save.
+    appmod.trader.store.set_setting("ui_prefs", '{"hotkeysOn": true, "hotkeys": {"be": "KeyB"}}')
+    assert post({"hotkeysOn": True}) == 200 and "hotkeysOn" not in c.get("/api/ui/prefs").json()
+    assert "hotkeys" not in c.get("/api/ui/prefs").json()
+    good = {"ticket": {"ask": 0.05, "bid": -0.02}, "partial": {"ask": 0, "bid": 0}, "add": {"ask": 1, "bid": -1}}
+    assert post({"offsets": good}) == 200 and c.get("/api/ui/prefs").json()["offsets"]["ticket"] == {"ask": 0.05, "bid": -0.02}
+    for bad in ({**good, "ticket": {"ask": 1.5, "bid": 0}}, {**good, "ticket": {"ask": 0.005, "bid": 0}},
+                {**good, "ticket": {"ask": True, "bid": 0}}, {**good, "ticket": {"ask": "0.05", "bid": 0}},
+                {"ticket": {"ask": 0, "bid": 0}}, {**good, "extra": {"ask": 0, "bid": 0}}, {**good, "add": {"ask": 0}}, []):
+        assert post({"offsets": bad}) == 400, bad
+    assert post({"partMode": "ask"}) == 200 and post({"partMode": "bidplus"}) == 200 and post({"partMode": "junk"}) == 400
+
+
+def test_full_size_partial_with_an_offset_is_refused_not_closed_at_market(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    monkeypatch.setattr(trader, "quote", lambda s, max_age=0: {"bid": 906.10, "ask": 906.30, "mark": 906.2})
+    trader._client = Broker([_mu_oco()], fill_limits=True)
+    r = trader.take_partial("MXR", 1.0, None, [], set(), mode="ask", offset="0.05")
+    assert not r["ok"] and "whole position" in r["error"] and trader._client.placed == [], r
+    trader._client = Broker([_mu_oco()], fill_limits=True)           # without an offset it is still a Close
+    r = trader.take_partial("MXR", 1.0, None, [], set(), mode="ask")
+    assert trader._client.placed and trader._client.placed[0]["orderType"] == "MARKET", r
+
+
+def test_a_share_count_partial_marked_only_part_never_becomes_a_close(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    trader._client = Broker([_mu_oco()])                      # short 57
+    for n in (57, 100):
+        r = trader.take_partial("MXR", None, n, [], set(), mode="market", only_part=True)
+        assert not r["ok"] and "whole position" in r["error"] and "Nothing sent" in r["error"], r
+    assert trader._client.placed == []
+    r = trader.take_partial("MXR", None, 20, [], set(), mode="market", only_part=True)
+    assert r["ok"], r
+    assert trader._client.placed[0]["orderLegCollection"][0]["quantity"] == 20
+
+
+# ---- a stop or target dragged on a chart: checked again on the fresh read (2026-11-23) ----------------
+
+def test_a_chart_move_goes_through_only_when_the_fresh_read_matches(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    trader._client = Broker([_mu_oco()])                      # MXR short 57, stop 913.23, target 900.18
+    good = {"kind": "stop", "side": "SHORT", "qty": 57, "from": 913.23}
+    for bad in ({**good, "from": 912.00}, {**good, "qty": 50}, {**good, "side": "LONG"}, {**good, "kind": "target"}, "x"):
+        r = trader.move_stop("MXR", "910.00", [], set(), bad)
+        assert not r["ok"] and r["error"].startswith("Nothing sent"), r
+    assert getattr(trader._client, "replaced", []) == [] and trader._client.placed == []
+    r = trader.move_stop("MXR", "910.00", [], set(), good)
+    assert r["ok"] and r["stop"] == "910.00", r
+    (oid, body), = trader._client.replaced
+    assert oid == 51 and body["stopPrice"] == "910.00"
+
+
+def test_a_chart_never_creates_a_stop_or_replaces_a_trailing_one(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    trader._client = Broker([])                               # MXR short 57, no orders at all
+    r = trader.move_stop("MXR", "912.00", [], set(), {"kind": "stop", "side": "SHORT", "qty": 57, "from": 913.23})
+    assert not r["ok"] and "not working any more" in r["error"] and trader._client.placed == []
+
+
+def test_a_chart_target_move_needs_the_single_target_it_showed(trader, monkeypatch):
+    monkeypatch.setattr(trading.time, "sleep", lambda s: None)
+    _mu_quote(trader, monkeypatch)
+    trader._client = Broker([_mu_oco()])                      # target 900.18
+    good = {"kind": "target", "side": "SHORT", "qty": 57, "from": 900.18}
+    r = trader.set_target("MXR", "895.50", None, [], set(), None, expect={**good, "from": 901.00})
+    assert not r["ok"] and r["error"].startswith("Nothing sent") and trader._client.placed == []
+    r = trader.set_target("MXR", "895.50", None, [], set(), None, expect={**good, "kind": "stop"})
+    assert not r["ok"] and r["error"].startswith("Nothing sent") and trader._client.placed == []

@@ -7,9 +7,14 @@ using the same Schwab login):
     orders, 59-day sweep  every 30 s   4   (status WORKING + PENDING_ACTIVATION: older
                                             GTC orders; an unfiltered 59-day query times out)
     transactions today    every 10 s   6
-    quotes (batched)      every 3 s   20   (open positions and working orders, one request)
+    quotes (batched)      every 3 s   20   (open positions, working orders and the symbols the
+                                            charts show, one request)
     transactions, 3 days  every 10 min     (late corrections to earlier sessions)
     order_details         as needed        (orders that drop out of the working set)
+    price_history         0 to 4           (chart candles, optional watch and charts packages: only
+                                            while under 58 requests in the minute, shed first; on
+                                            its own thread with its own read-only client, so a slow
+                                            read never holds up the polls above)
                                      ----
                                      ~54
     ticket quotes (outside this limiter) every 5 s while a ticket window has focus, else every
@@ -40,6 +45,10 @@ TXN_CAP = 3000             # Schwab's max transactions per response
 ORDER_SWEEP_DAYS = 59      # orders endpoint accepts at most ~60 days
 SWEEP_STATUSES = ("WORKING", "PENDING_ACTIVATION")
 MAX_PER_MIN = 70           # hard ceiling for this app, leaves room for other apps on the same login
+HISTORY_HEADROOM = 12      # chart candles are asked only while this many requests of the minute are unused
+HISTORY_EVERY = 2.0        # seconds between two chart reads at the very least
+HISTORY_LIMITED = 300.0    # after any 429: no chart reads for this long
+QUOTE_SYMBOLS = 200        # symbols in the one batched quote read
 DETAILS_PER_SWEEP = 3
 
 INTERVALS = {"account": 5, "orders_today": 5, "orders_sweep": 30, "transactions": 10,
@@ -73,6 +82,24 @@ class Poller:
         self.trail_best: dict[int, float] = {}   # trailing stop order id -> best price seen
         self.hours: dict = {}       # today's and the next regular session (Schwab, holidays and early closes)
         self.trader = None   # set by the app; the poller never sends orders (Auto B/E hands its one move to it)
+        # Optional observer (companion/watch): called with each rebuilt state, the raw quotes and what is
+        # fresh. It reads; it gets no client and no trader, and its errors never break the rebuild.
+        self.watch = None
+        # Optional, lowest priority (companion/watch chart): (want, done). want() names a symbol and the
+        # price_history arguments, or None; done(symbol, json or None) takes the answer. One request at
+        # a time, only with budget to spare, shed first: it never takes a slot the core polls need.
+        self.watch_history = None
+        self._next_history = 0.0
+        self._hclient = None         # the history thread's own read-only client
+        self._hthread: threading.Thread | None = None
+        # Optional (companion/charts): () -> symbols a chart shows. They ride the batched quote read
+        # (no extra request) and are kept out of the evidence store.
+        self.extra_quotes = None
+        self._chart_only: set[str] = set()
+        self._no_extra_until = 0.0       # after a quote read with extra symbols failed: core symbols only
+        # The last quote read that was really sent: (when, the symbols it asked for). With nothing to
+        # quote no request goes out, and self.quotes then holds an OLD answer: nobody may take it for new.
+        self.quotes_read: tuple[float, frozenset] | None = None
         # Every order id ever seen finished. Schwab's WORKING sweep can return a frozen
         # stand-alone copy of an order that actually filled inside an OCO.
         self.terminal: set[int] = terminal_ids(self.store.all_orders())
@@ -85,6 +112,7 @@ class Poller:
         self.last_rebuild: str | None = None
         self._next = {k: 0.0 for k in INTERVALS}
         self._sent: deque[float] = deque()
+        self._sent_lock = threading.Lock()       # the request window is shared by three kinds of thread
         self._cooldown_until = 0.0
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -97,6 +125,8 @@ class Poller:
             return
         self._thread = threading.Thread(target=self._run, name="schwab-poller", daemon=True)
         self._thread.start()
+        self._hthread = threading.Thread(target=self._history_loop, name="schwab-history", daemon=True)
+        self._hthread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -110,20 +140,28 @@ class Poller:
     def _throttle(self) -> None:
         """Block until a request fits under MAX_PER_MIN and any 429 cooldown is over."""
         while not self._stop.is_set():
-            now = time.monotonic()
-            while self._sent and now - self._sent[0] > 60:
-                self._sent.popleft()
-            wait = max(self._cooldown_until - now,
-                       (self._sent[0] + 60 - now) if len(self._sent) >= MAX_PER_MIN else 0)
-            if wait <= 0:
-                self._sent.append(now)
-                return
+            with self._sent_lock:
+                now = time.monotonic()
+                while self._sent and now - self._sent[0] > 60:
+                    self._sent.popleft()
+                wait = max(self._cooldown_until - now,
+                           (self._sent[0] + 60 - now) if len(self._sent) >= MAX_PER_MIN else 0)
+                if wait <= 0:
+                    self._sent.append(now)
+                    return
             self._stop.wait(min(wait, 1.0))
+
+    def _used(self) -> int:
+        """Requests sent in the last minute, by every thread."""
+        with self._sent_lock:
+            now = time.monotonic()
+            return sum(1 for t in self._sent if now - t <= 60)
 
     def note_external_request(self, retry_after=None) -> None:
         """Order traffic from the trader: counted in the same per-minute window (without blocking
         an order), and a 429 on it pauses the poller's own requests."""
-        self._sent.append(time.monotonic())
+        with self._sent_lock:
+            self._sent.append(time.monotonic())
         if retry_after is not None:
             self._cooldown_until = time.monotonic() + _retry_after(str(retry_after))
 
@@ -259,9 +297,16 @@ class Poller:
             if syms:
                 data = self._call(name, lambda: self.client.quotes(syms))
                 if not isinstance(data, dict):
+                    if self._chart_only:
+                        # The read carried symbols a chart or a lookup added. Whatever went wrong, the
+                        # next reads ask for the positions and orders alone: their quotes come first.
+                        self._no_extra_until = time.monotonic() + 30.0
                     return False
                 self.quotes = data
-                self.store.save_quotes({k: v for k, v in data.items() if isinstance(v, dict)})
+                self.quotes_read = (time.monotonic(), frozenset(syms))
+                # Symbols only a chart asked for are a picture, not evidence: they are not stored.
+                self.store.save_quotes({k: v for k, v in data.items()
+                                        if isinstance(v, dict) and k not in self._chart_only and k != "errors"})
         self._ok(name)
         return True
 
@@ -308,7 +353,16 @@ class Poller:
             for ch in o.get("childOrderStrategies") or []:
                 for leg in ch.get("orderLegCollection") or []:
                     syms.add(leg["instrument"]["symbol"])
-        return sorted(syms)[:200]
+        core = sorted(syms)[:QUOTE_SYMBOLS]
+        extra: list[str] = []
+        if self.extra_quotes is not None and time.monotonic() >= getattr(self, "_no_extra_until", 0.0):
+            try:
+                extra = [s for s in self.extra_quotes() if isinstance(s, str) and s not in syms]
+            except Exception:
+                log.exception("chart quote symbols failed")
+        extra = extra[:max(0, QUOTE_SYMBOLS - len(core))]
+        self._chart_only = set(extra)
+        return core + extra
 
     def _merged_orders(self) -> list[dict]:
         merged = dict(self.orders_followed)
@@ -417,6 +471,12 @@ class Poller:
             self._add_r_and_log(st, today, txns)
             self._auto_be(st)
         self._trail_estimates(st)
+        if self.watch is not None:
+            try:
+                self.watch(st, self.quotes, {"account": self._fresh("account"), "orders": self._orders_fresh(),
+                                             "quotes": self._fresh("quotes"), "regular": self._regular_session()})
+            except Exception:
+                log.exception("watch observer failed")
         with self._lock:
             self.state = st
 
@@ -583,8 +643,10 @@ class Poller:
                 left = schwab.auth_hours_left()
                 if left is None or left < schwab.SAFETY_HOURS:
                     # Keep serving cached data, clearly stale; never trigger an interactive login.
-                    self.status = "Schwab login expiring: run login.bat (python -m companion.login)"
+                    self.status = ("Schwab login expiring: click Sign in to Schwab (top right) or run login.bat. "
+                                   "Edge Trader reconnects by itself, no restart.")
                     self.client = None
+                    self._hclient = None
                     self._publish_status()
                     self._stop.wait(60)
                     continue
@@ -611,6 +673,51 @@ class Poller:
                 self._publish_status()
                 self._stop.wait(5)
             self._stop.wait(0.5)
+
+    def _history_loop(self) -> None:
+        """The charts' own thread: a slow price_history read waits here, never in the core loop."""
+        while not self._stop.wait(0.5):
+            self._history_step()
+
+    def _history_api(self):
+        """A read-only client of this thread's own (the same allowlist as the poller's), made when
+        first needed. None when it cannot be made: the charts then simply get no new candles."""
+        if self._hclient is None:
+            try:
+                self._hclient = schwab.make_client()
+            except Exception as e:
+                log.warning("chart history client not available: %r", e)
+        return self._hclient
+
+    def _history_step(self) -> None:
+        """At most one price_history read for the charts, and only when the minute has room for it."""
+        if self.watch_history is None or self.client is None or time.monotonic() < self._next_history:
+            return
+        self._next_history = time.monotonic() + HISTORY_EVERY
+        try:
+            if self.cooldown_left() > 0:
+                # Schwab answered 429 to something (a poll, an order, a chart read): the pictures wait
+                # for minutes, well beyond the pause every request takes.
+                self._next_history = time.monotonic() + HISTORY_LIMITED
+                return
+            if self._used() + 1 > MAX_PER_MIN - HISTORY_HEADROOM:
+                return                       # optional work is skipped, never queued
+            client = self._history_api()
+            if client is None:
+                return
+            want, done = self.watch_history
+            ask = want()
+            if not ask:
+                return
+            sym, args = ask
+            data = self._call("history", lambda: client.price_history(sym, **args))
+            if data is None and str(self.fresh.get("history", {}).get("error") or "").startswith("rate limited"):
+                # Schwab said stop (the limit is shared with other apps on this login): the pictures
+                # wait for minutes, well beyond the pause every request already takes.
+                self._next_history = time.monotonic() + HISTORY_LIMITED
+            done(sym, data if isinstance(data, dict) else None)
+        except Exception:
+            log.exception("chart history step failed")
 
     def _publish_status(self) -> None:
         with self._lock:

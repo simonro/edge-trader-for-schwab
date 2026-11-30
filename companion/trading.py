@@ -24,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from . import schwab
-from .bracket import EQUITY, MIN_STOP_TICKS, Plan, _to_tick, bracket_order, fmt, plan, put_call, tick, ticks_for
+from .bracket import (EQUITY, INSIDE_MODES, MIN_STOP_TICKS, MODE_TXT, Plan, _to_tick, bracket_order, fmt, inside_ok,
+                      inside_price, plan, put_call, tick, ticks_for)
 from .orders import LIVE, TERMINAL, PendingOrder, pending_orders, stop_coverage, terminal_ids
 from .pnl import ET
 from .store import Store, now_iso
@@ -416,6 +417,71 @@ def parse_chain(body: dict, pc: str) -> dict:
             "underlying_name": und.get("description"), "rows": rows}
 
 
+PART_MODES = ("mid", "market", "ask", "bid", "bidplus", "askminus")   # partial / add price modes
+
+
+def _offset_error(mode, offset) -> str | None:
+    """A bad Ask / Bid price offset, said before anything is read or sent (None when fine). The
+    stocks-only rule is checked again where the asset is known (_send_partial)."""
+    from .bracket import price_offset
+    if mode not in ("ask", "bid"):
+        return None
+    err = price_offset(offset)[1]
+    return f"{err[0].upper()}{err[1:]}. Nothing was sent." if err else None
+
+
+def chart_expect_mismatch(expect, kind: str, side: str, qty: float, stops: list, targets: list) -> str | None:
+    """A stop or target move dragged on a chart, checked on the FRESH read the order is built from
+    (the dashboard's own state can be seconds old). expect: what the chart showed when the line was
+    dragged ({"kind", "side", "qty", "from"}). stops / targets: the live exit orders of the position
+    just read from Schwab. None when they still are what the chart showed, else why nothing is sent.
+    Never a trailing stop, never one of several targets."""
+    import math
+    if not isinstance(expect, dict) or expect.get("kind") != kind:
+        return "Nothing sent: the chart's request could not be read."
+    try:
+        want_qty, was = float(expect.get("qty")), float(expect.get("from"))
+    except (TypeError, ValueError):
+        return "Nothing sent: the chart's request could not be read."
+    if not (math.isfinite(want_qty) and math.isfinite(was)):
+        return "Nothing sent: the chart's request could not be read."
+    if expect.get("side") != side or abs(abs(qty) - want_qty) > 1e-9:
+        return "Nothing sent: the position is not what the chart showed any more (side or size changed)."
+    if any(str(p.order_type).startswith("TRAILING") for p in stops):
+        return "Nothing sent: this position has a trailing stop now. Change it in the workbench."
+    if kind == "stop":
+        prices = [p.stop for p in stops if p.stop is not None]
+        if not stops or len(prices) != len(stops):
+            return "Nothing sent: the stop the chart showed is not working any more."
+        now = min(prices) if side == "LONG" else max(prices)       # the one the dashboard shows
+    else:
+        if len(targets) != 1 or targets[0].price is None:
+            return "Nothing sent: the chart only moves a single target. Use the workbench."
+        now = targets[0].price
+    if abs(float(now) - was) > 1e-6:
+        return f"Nothing sent: the {kind} is at {float(now):g} now, not at {was:g} as the chart showed."
+    return None
+
+
+def quote_fields(sym: str, entry: dict) -> dict:
+    """One symbol's entry of Schwab's quotes answer, as the ticket reads it."""
+    q, ref = entry.get("quote") or {}, entry.get("reference") or {}
+    asset = entry.get("assetMainType")
+    underlying = ref.get("underlying") or (_occ_root(sym) if asset == "OPTION" else None)
+    penny = ref.get("isPennyPilot")
+    return {"symbol": sym, "found": bool(q), "bid": q.get("bidPrice"), "ask": q.get("askPrice"),
+            "last": q.get("lastPrice"), "mark": q.get("mark"), "change_pct": q.get("netPercentChange"),
+            "name": ref.get("description"), "exchange": ref.get("exchangeName"),
+            "asset_type": asset, "underlying": underlying, "multiplier": ref.get("multiplier"),
+            "is_penny": penny if isinstance(penny, bool) else None, "realtime": entry.get("realtime"),
+            "deliverables": ref.get("deliverables"), "put_call": put_call(sym) if asset == "OPTION" else None,
+            "expiration": (f"{ref['expirationYear']:04d}-{ref['expirationMonth']:02d}-{ref['expirationDay']:02d}"
+                           if all(isinstance(ref.get(k), int) for k in ("expirationYear", "expirationMonth",
+                                                                      "expirationDay")) else None),
+            "strike": ref.get("strikePrice"),
+            "ticks": ticks_for(asset, underlying, penny if isinstance(penny, bool) else None)}
+
+
 class Trader:
     expected_hash: str | None = None   # set by the poller: orders only ever go to the shown account
     on_request = None                  # set by the poller: counts order traffic in its limiter
@@ -517,22 +583,7 @@ class Trader:
             return hit[1]
         r = self._logged("ticket_quote", lambda: self._ensure().quotes([sym]))
         r.raise_for_status()
-        entry = (r.json() or {}).get(sym) or {}
-        q, ref = entry.get("quote") or {}, entry.get("reference") or {}
-        asset = entry.get("assetMainType")
-        underlying = ref.get("underlying") or (_occ_root(sym) if asset == "OPTION" else None)
-        penny = ref.get("isPennyPilot")
-        out = {"symbol": sym, "found": bool(q), "bid": q.get("bidPrice"), "ask": q.get("askPrice"),
-               "last": q.get("lastPrice"), "mark": q.get("mark"), "change_pct": q.get("netPercentChange"),
-               "name": ref.get("description"), "exchange": ref.get("exchangeName"),
-               "asset_type": asset, "underlying": underlying, "multiplier": ref.get("multiplier"),
-               "is_penny": penny if isinstance(penny, bool) else None, "realtime": entry.get("realtime"),
-               "deliverables": ref.get("deliverables"), "put_call": put_call(sym) if asset == "OPTION" else None,
-               "expiration": (f"{ref['expirationYear']:04d}-{ref['expirationMonth']:02d}-{ref['expirationDay']:02d}"
-                              if all(isinstance(ref.get(k), int) for k in ("expirationYear", "expirationMonth",
-                                                                         "expirationDay")) else None),
-               "strike": ref.get("strikePrice"),
-               "ticks": ticks_for(asset, underlying, penny if isinstance(penny, bool) else None)}
+        out = quote_fields(sym, (r.json() or {}).get(sym) or {})
         self._quote_cache[sym] = (time.monotonic(), out)
         return out
 
@@ -564,7 +615,10 @@ class Trader:
                  trail_basis=req.get("trail_basis") or "MARK", limit_override=limit_override,
                  asset=asset, multiplier=mult, ticks=q.get("ticks") or ticks_for(asset),
                  size_mode=req.get("size_mode") or "risk", qty=req.get("qty"),
-                 target=req.get("targets", 1) not in (0, "0"), limit_price=req.get("limit_price"))
+                 target=req.get("targets", 1) not in (0, "0"), limit_price=req.get("limit_price"),
+                 entry_offset=req.get("entry_offset"))
+        if p.entry in INSIDE_MODES and q.get("realtime") is False and not p.errors:
+            p.errors.append("Bid+ and Ask- need a real-time quote (this one is delayed)")
         if odd:
             # Schwab's real deliverables format is unconfirmed: the reason is shown so a wrong refusal is easy to spot.
             p.errors.insert(0, f"non-standard contract ({odd}): not traded from the ticket")
@@ -719,6 +773,12 @@ class Trader:
             return {"ok": False, "error": f"Price moved: entry is now {f(now.limit)} (ticket showed "
                     f"{f(exp_limit)}, more than {f(lock)} away). Review and click again.",
                     "plan": now.as_dict()}
+        # Bid+ / Ask- promise a price INSIDE the spread. The lock above only catches a move against
+        # the entry; a quote that moved the other way would leave the shown limit through the market.
+        if p.entry in INSIDE_MODES and not inside_ok(exp_limit, Decimal(str(q.get("bid") or 0)),
+                                                     Decimal(str(q.get("ask") or 0)), p.entry, long, p.ticks):
+            return {"ok": False, "error": f"Price moved: {f(exp_limit)} is no longer a {MODE_TXT[p.entry]} price "
+                    f"(now {f(now.limit)}). Review and click again.", "plan": now.as_dict()}
         # After a move in favour the fill comes nearer the stop: keep the minimum stop distance
         # from where it would fill now, not from the displayed price.
         room = (now.limit - p.stop if long else p.stop - now.limit) if p.stop else None
@@ -1360,7 +1420,8 @@ class Trader:
 
     # ---- move stop (B/E or any price) ------------------------------------------------------
 
-    def move_stop(self, symbol: str, new_stop, orders: list[dict], known_terminal: set[int]) -> dict:
+    def move_stop(self, symbol: str, new_stop, orders: list[dict], known_terminal: set[int],
+                  expect: dict | None = None) -> dict:
         """Change the stop price of every live stop protecting this position, keeping each one
         inside its OCO (Schwab replace = PUT on the stop order). Quantity and everything else stay
         the same. Afterwards: verify the new stop is working and each OCO's target still is."""
@@ -1373,7 +1434,7 @@ class Trader:
             gate = self._spread_gate([symbol], symbol=symbol)
             if gate:
                 return gate
-            return self._move_stop_locked(symbol, new_stop, orders, known_terminal)
+            return self._move_stop_locked(symbol, new_stop, orders, known_terminal, expect=expect)
         except Exception as e:
             log.exception("move stop failed")
             return {"ok": False, "symbol": symbol, "error": f"Move stop failed: {e}. Check thinkorswim."[:300]}
@@ -1387,7 +1448,7 @@ class Trader:
         return b["entry"] if b else position_avg
 
     def _move_stop_locked(self, symbol: str, new_stop, orders: list[dict], known_terminal: set[int],
-                          only: str | None = None, allowed: set[int] | None = None) -> dict:
+                          only: str | None = None, allowed: set[int] | None = None, expect: dict | None = None) -> dict:
         """only = "LONG" | "SHORT": the automatic B/E move. Then nothing but an in-place replace of
         fixed stops on that side, each one inside the ticket's own order tree (allowed): no stop
         created, no trail rebuilt, and a stop that is already at or past the new price (checked on
@@ -1426,6 +1487,12 @@ class Trader:
         from .orders import pending_orders
         stops = [p for p in pending_orders(fresh, terminal)
                  if p.symbol == symbol and p.role == "STOP" and p.live and p.legs == 1 and p.exits(side)]
+        if expect is not None:
+            # A move dragged on a chart: the fresh read must still show the position and the stop the
+            # chart showed. No stop created, no trailing stop replaced, from a chart.
+            why = chart_expect_mismatch(expect, "stop", side, qty, stops, [])
+            if why:
+                return {"ok": False, "symbol": symbol, "error": why}
         if only and (not stops or any(p.order_type.startswith("TRAILING") for p in stops)):
             return {"ok": False, "symbol": symbol, "error": "No fixed stop to move (none, or a trailing stop). Not moved."}
         if only and any(p.order_id not in (allowed or set()) for p in stops):
@@ -1832,7 +1899,7 @@ class Trader:
 
     def set_target(self, symbol: str, price, r_mult, orders: list[dict], known_terminal: set[int],
                    basis: dict | None, prior_trail_level=None, trail_choice: dict | None = None,
-                   trail_info: dict | None = None) -> dict:
+                   trail_info: dict | None = None, expect: dict | None = None) -> dict:
         """Put one target on the whole position, at a price or at R x the frozen risk (entry fill
         and original stop of the companion ticket). Sent as ONE new OCO with the current stop for
         the full size; Schwab drops the old exits as it enters, so the stop is never removed first.
@@ -1847,7 +1914,7 @@ class Trader:
             if gate:
                 return gate
             return self._set_target_locked(symbol, price, r_mult, orders, known_terminal, basis, prior_trail_level,
-                                           trail_choice, trail_info)
+                                           trail_choice, trail_info, expect)
         except Exception as e:
             log.exception("set target failed")
             return {"ok": False, "symbol": symbol, "error": f"Set target failed: {e}. Check thinkorswim."[:300]}
@@ -1855,7 +1922,7 @@ class Trader:
             self._send_lock.release()
 
     def _set_target_locked(self, symbol, price, r_mult, orders, known_terminal, basis, prior_trail_level=None,
-                           trail_choice=None, trail_info=None) -> dict:
+                           trail_choice=None, trail_info=None, expect=None) -> dict:
         from decimal import ROUND_CEILING, ROUND_HALF_UP
         from .bracket import _to_tick
         from .orders import pending_orders
@@ -1898,6 +1965,15 @@ class Trader:
                              "it would fill now. Use a partial or Close instead."}
         fresh = self._fresh_orders(client, orders)
         pend = pending_orders(fresh, terminal_ids(fresh) | known_terminal)
+        if expect is not None:
+            # A target dragged on a chart: the fresh read must still show the position and the single
+            # target the chart showed, and no trailing stop.
+            why = chart_expect_mismatch(
+                expect, "target", side, qty,
+                [p for p in pend if p.symbol == symbol and p.role == "STOP" and p.live and p.exits(side)],
+                [p for p in pend if p.symbol == symbol and p.role == "TARGET" and p.live and p.exits(side)])
+            if why:
+                return {"ok": False, "symbol": symbol, "error": why}
         others = [p for p in pend if p.symbol == symbol and p.live and p.role not in ("STOP", "TARGET")]
         if others:
             return {"ok": False, "symbol": symbol,
@@ -1950,7 +2026,7 @@ class Trader:
     def take_partial(self, symbol: str, pct: float | None, shares: float | None,
                      orders: list[dict], known_terminal: set[int], mode: str = "mid",
                      prior_trail_level=None, confirm_leg: bool = False, trail_choice: dict | None = None,
-                     trail_info: dict | None = None) -> dict:
+                     trail_info: dict | None = None, offset=None, only_part: bool = False) -> dict:
         """Sell (or cover) part of the position at market, then put the stop and target back on
         the shares that are left, at the same prices, as one OCO. With a trailing stop, the user chooses
         first how it comes back (_trail_restart_check).
@@ -1961,6 +2037,9 @@ class Trader:
         symbol = symbol.upper().strip()
         if not market_open():
             return {"ok": False, "symbol": symbol, "error": regular_hours_text()}
+        bad = _offset_error(mode, offset)
+        if bad:
+            return {"ok": False, "symbol": symbol, "error": bad}
         if not self._send_lock.acquire(blocking=False):
             return {"ok": False, "symbol": symbol, "error": "Another order action is in progress."}
         try:
@@ -1968,8 +2047,8 @@ class Trader:
             if gate:
                 return gate
             return self._partial_locked(symbol, pct, shares, orders, known_terminal,
-                                        mode if mode in ("mid", "market", "ask", "bid") else "mid", prior_trail_level,
-                                        confirm_leg, trail_choice, trail_info)
+                                        mode if mode in PART_MODES else "mid", prior_trail_level,
+                                        confirm_leg, trail_choice, trail_info, offset, only_part)
         except Exception as e:
             log.exception("partial failed")
             return {"ok": False, "symbol": symbol,
@@ -2029,18 +2108,37 @@ class Trader:
         return self._logged("place_order", lambda: client.place_order(self._hash, order))
 
     def _send_partial(self, client, symbol: str, instr: str, asset: str, n: int, mode: str,
-                      kind: str = "partial") -> dict:
+                      kind: str = "partial", offset=None) -> dict:
         """Mid / Ask / Bid: a limit at that price (the mid rounded one tick toward a fill), wait up
         to MID_WAIT_S, cancel what did not fill and send it at market (the shares left have no stop
         while it rests, so the wait stays short). Market: market at once.
         Schwab cancels the stop/target the moment the first order enters, so the wait is time
-        without a stop; it is kept short."""
-        from .bracket import _to_tick, tick
+        without a stop; it is kept short.
+        offset (stocks, Ask / Bid only): signed dollars added to that literal price ("ask +0.05").
+        A bad offset refuses here, before anything is sent."""
+        from .bracket import _to_tick, offset_price, offset_txt, price_offset, tick
         selling = instr.startswith("SELL")
         what = "add" if kind == "add" else "partial"
         price = None
         where = mode
         tk = ticks_for(asset)
+        off = Decimal(0)
+        if mode in ("ask", "bid"):
+            off, err = price_offset(offset, asset)
+            if err:
+                return {"error": f"{err[0].upper()}{err[1:]}. Nothing was sent; your stop/target should still be working."}
+            where = f"{mode}{offset_txt(off)}"
+        if mode in INSIDE_MODES:
+            # A price inside the spread, or nothing: no usable real-time quote never becomes a market order.
+            keep = "Nothing was sent; your stop/target should still be working."
+            if asset == "OPTION":
+                return {"error": f"Bid+ and Ask- are for stocks. {keep}"}
+            q = self.quote(symbol, max_age=0)
+            bid, ask = Decimal(str(q.get("bid") or 0)), Decimal(str(q.get("ask") or 0))
+            price = None if q.get("realtime") is False else inside_price(bid, ask, mode, tk)
+            where = MODE_TXT[mode]
+            if price is None or price <= 0:
+                return {"error": f"No usable real-time quote for a {where} price. {keep}"}
         if mode in ("mid", "ask", "bid"):
             q = self.quote(symbol, max_age=0)
             tk = self._ticks(symbol, asset, q)
@@ -2048,9 +2146,14 @@ class Trader:
             if mode == "mid" and bid > 0 and ask > bid + tick(bid, tk):
                 price = _to_tick((bid + ask) / 2, ROUND_FLOOR if selling else "ROUND_CEILING", tk)
             elif mode == "bid" and bid > 0:
-                price = _to_tick(bid, ROUND_FLOOR, tk)          # literal bid (takes for a sell, rests for a cover)
+                price = offset_price(_to_tick(bid, ROUND_FLOOR, tk), off, ROUND_FLOOR, tk)   # literal bid (takes for a sell, rests for a cover)
             elif mode == "ask" and ask > 0:
-                price = _to_tick(ask, "ROUND_CEILING", tk)      # literal ask (rests for a sell, takes for a cover)
+                price = offset_price(_to_tick(ask, "ROUND_CEILING", tk), off, "ROUND_CEILING", tk)   # literal ask (rests for a sell, takes for a cover)
+            if price is not None and price <= 0:
+                return {"error": f"The {where} price is at or below $0. Nothing was sent; your stop/target should still be working."}
+            if price is None and off:
+                # An offset is a price the user chose: with no quote to add it to, do not fall back to market.
+                return {"error": f"No {mode} quote for the {where} price. Nothing was sent; your stop/target should still be working."}
         how = f"limit {fmt(price, tk)} at the {where}" if price else "market"
         uncertain_rest = False
         self.store.log_action(kind, symbol, None, "SENDING", f"{instr} {n} {how}")
@@ -2139,7 +2242,8 @@ class Trader:
 
     def _partial_locked(self, symbol: str, pct, shares, orders: list[dict], known_terminal: set[int],
                         mode: str = "mid", prior_trail_level=None, confirm_leg: bool = False,
-                        trail_choice: dict | None = None, trail_info: dict | None = None) -> dict:
+                        trail_choice: dict | None = None, trail_info: dict | None = None, offset=None,
+                        only_part: bool = False) -> dict:
         from .orders import pending_orders
         client = self._ensure()
         blocked = self._blocked(symbol, client)
@@ -2159,11 +2263,26 @@ class Trader:
             n = int(size * float(pct or 0))
         if n < 1:
             return {"ok": False, "symbol": symbol, "error": f"{pct or shares} of {size:g} {unit_w} is less than 1 {one}."}
+        if n >= size and only_part:
+            # A fixed-count button (the Pad): it must never become a market Close by itself.
+            return {"ok": False, "symbol": symbol,
+                    "error": f"{n:g} {unit_w} is the whole position ({size:g} held). Nothing sent. Use Close."}
         if n >= size and (trail_choice or {}).get("choice"):
             # The choice was made for a partial of a trailing position; it is now the whole position.
             return {"ok": False, "symbol": symbol,
                     "error": f"The position changed since you chose ({size:g} {unit_w} left): this would now close "
                              "all of it. Nothing sent. Use Close if that is what you want."}
+        off = Decimal(0)
+        if mode in ("ask", "bid"):
+            from .bracket import offset_txt, price_offset
+            off, err = price_offset(offset, asset)          # stocks only: said here, where the asset is known
+            if err:
+                return {"ok": False, "symbol": symbol, "error": f"{err[0].upper()}{err[1:]}. Nothing was sent."}
+        if n >= size and off:
+            # All of it is a Close, and a Close goes at market: the price the user asked for would not apply.
+            return {"ok": False, "symbol": symbol,
+                    "error": f"{n:g} {unit_w} is the whole position, which closes at market: your {mode}{offset_txt(off)} "
+                             "price would not apply. Nothing sent. Use Close, or send fewer."}
         if n >= size:
             return self._close_locked(symbol, orders, known_terminal, confirm_leg)
         instr = {("EQUITY", True): "SELL", ("EQUITY", False): "BUY_TO_COVER",
@@ -2190,7 +2309,7 @@ class Trader:
         if fixed is not None:            # the user chose to end the trail at the level it had reached
             trail, stop = None, float(fixed)
         tif = _exit_tif(pend, symbol, side)       # GTC exits come back GTC
-        sent = self._send_partial(client, symbol, instr, asset, n, mode)
+        sent = self._send_partial(client, symbol, instr, asset, n, mode, offset=offset)
         if sent.get("error"):
             return {"ok": False, "symbol": symbol, "error": sent["error"], "unresolved_close": bool(sent.get("unresolved"))}
         filled, avg, how = sent["filled"], sent["avg"], sent["how"]
@@ -2285,7 +2404,7 @@ class Trader:
     # ---- add shares ------------------------------------------------------------------------
 
     def add_shares(self, symbol: str, shares, mode: str, stop_mode: str, orders: list[dict],
-                   known_terminal: set[int], opened: str | None) -> dict:
+                   known_terminal: set[int], opened: str | None, offset=None) -> dict:
         """Add shares to an open stock position, then put ONE exit OCO back on the whole new size.
 
         Schwab cancels the symbol's working stop/target the moment the add enters, so the position
@@ -2308,14 +2427,17 @@ class Trader:
             return {"ok": False, "symbol": symbol, "error": "Type how many shares to add."}
         if stop_mode not in ("price", "risk"):
             return {"ok": False, "symbol": symbol, "error": "Pick Keep stop or Keep risk."}
+        bad = _offset_error(mode, offset)
+        if bad:
+            return {"ok": False, "symbol": symbol, "error": bad}
         if not self._send_lock.acquire(blocking=False):
             return {"ok": False, "symbol": symbol, "error": "Another order action is in progress."}
         try:
             gate = self._spread_gate([symbol], symbol=symbol)
             if gate:
                 return gate
-            return self._add_locked(symbol, n, mode if mode in ("mid", "market", "ask", "bid") else "mid",
-                                    stop_mode, orders, known_terminal, opened)
+            return self._add_locked(symbol, n, mode if mode in PART_MODES else "mid",
+                                    stop_mode, orders, known_terminal, opened, offset)
         except Exception as e:
             log.exception("add shares failed")
             return {"ok": False, "symbol": symbol,
@@ -2332,7 +2454,7 @@ class Trader:
         return _to_tick(raw, ROUND_CEILING if side == "LONG" else ROUND_FLOOR, EQUITY)
 
     def _add_locked(self, symbol: str, n: int, mode: str, stop_mode: str, orders: list[dict],
-                    known_terminal: set[int], opened: str | None) -> dict:
+                    known_terminal: set[int], opened: str | None, offset=None) -> dict:
         client = self._ensure()
         blocked = self._blocked(symbol, client)
         if blocked:
@@ -2375,7 +2497,7 @@ class Trader:
                     "error": f"The stop {stop:g} is at or past your average {old_avg:g}: there is no risk to keep. "
                              "Use Keep stop. Nothing sent."}
         instr = "BUY" if side == "LONG" else "SELL_SHORT"
-        sent = self._send_partial(client, symbol, instr, asset, n, mode, kind="add")
+        sent = self._send_partial(client, symbol, instr, asset, n, mode, kind="add", offset=offset)
         if sent.get("error"):
             return {"ok": False, "symbol": symbol, "error": sent["error"], "unresolved_close": bool(sent.get("unresolved"))}
         try:

@@ -9,15 +9,16 @@ A local day-trading dashboard and one-click order ticket for a Charles Schwab ac
 Schwab Trader API. It shows your open positions with live R, open and realized P&L and every working
 order, and lets you enter a fully protected bracket (entry, stop and target, sized from the dollars you
 want to risk) and manage it with one click: stop to break-even, move the stop, trail it, replace the
-target, take partials, cancel or close. It runs on your own computer, next to thinkorswim or your charts.
+target, take partials, cancel or close. A chart of the selected trade, a quick entry pad with your own
+buttons and keys, and position alerts sit beside it. It runs on your own computer, next to thinkorswim.
 
-- **Your data stays on your computer.** No account with us, no cloud, no telemetry. The app talks only to Schwab.
+- **Your data stays on your computer.** No account with us, no cloud, no telemetry. The app talks to Schwab, and to nothing else you have not switched on.
 - **Every order is your click.** No signals, no auto-trading. Two exceptions, both opt-in per trade: pick "Auto B/E 1R" on the ticket and the app moves that trade's stop to break-even once, when price reaches +1R; tick "Send when hit" on a spread's stop and the app sends that spread's close once, when the stop is reached.
 - **Protection first.** Entries go in as one Schwab bracket, so the stop and target live at Schwab even if the app or your PC is off. Leaving out the stop is possible only when you size by quantity, and the ticket asks you to confirm it every time.
 - **Honest numbers.** P&L comes from your own fills, and anything incomplete is labeled as such, never shown as complete.
 - **Free and MIT licensed.** No paid tier.
 
-**[Quick start](#quick-start)** · **[Your Schwab app](#your-schwab-app)** · **[Releases](https://github.com/simonro/edge-trader-for-schwab/releases)** · **[Privacy](#privacy-and-your-data)**
+**[Quick start](#quick-start)** · **[Your Schwab app](#your-schwab-app)** · **[Live quotes with Edge Scanner](#works-better-with-edge-scanner)** · **[Releases](https://github.com/simonro/edge-trader-for-schwab/releases)** · **[Privacy](#privacy-and-your-data)**
 
 **What this is not:** not financial advice, not a signal service, not affiliated with or endorsed by
 Charles Schwab. Every screenshot below is invented demo data, not anyone's real account.
@@ -35,6 +36,10 @@ Edge Trader connects to Schwab through **[Schwabdev](https://github.com/tylerebo
 Schwab sign-in (OAuth), the token refresh and the API calls. Thank you, Tyler. If Edge Trader is useful
 to you, consider starring Schwabdev too.
 
+The position chart is drawn with **[Lightweight Charts](https://github.com/tradingview/lightweight-charts)**
+by TradingView (Apache 2.0 licence). The library file ships with Edge Trader and is served from your own
+computer; the candles come from your Schwab account's market data.
+
 ## Privacy and your data
 
 Edge Trader runs on your own computer and listens on `127.0.0.1` only (requests with any other host
@@ -44,6 +49,8 @@ name are refused). It needs no account and sends no telemetry.
 
 - Your Schwab tokens (`~/.schwabdev/tokens.db`, managed by Schwabdev) and your app key and secret (`.env`).
 - Everything the app records: positions, orders, fills, the action log and your settings, in `data/companion.db`.
+- Live prices from [Edge Scanner](#works-better-with-edge-scanner), if you connect it: both apps run on this
+  computer and talk over `127.0.0.1` only. Edge Trader asks it for the symbols it charts; nothing else goes across.
 
 ### What leaves your computer
 
@@ -54,6 +61,11 @@ name are refused). It needs no account and sends no telemetry.
 - **Your trading journal**, only if you set it up and only when you press Apply: the Journal sync sends your
   fills and your notes to the [Trading Journal AI](https://github.com/simonro/Trading-Journal-AI) address you
   enter. It must be on this computer unless you tick "Allow a journal on another computer".
+- **Telegram** (`api.telegram.org`), only if you put your own bot token and chat id in `.env` and switch
+  "Send alerts to Telegram" on: position alerts (near stop, near target, +1R reached, volume surge,
+  rejection at a level) and a notice when
+  alerts pause or resume. A message holds the symbol, the alert and the prices. Never the account, the
+  size or a P&L. Off by default.
 
 ### API keys
 
@@ -100,6 +112,70 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   bid. **Keep stop** leaves the stop where it is (more dollars at risk); **Keep risk** moves the stop so
   the dollars at risk stay the same. Then ONE stop and target go back on the whole new size, and 1R is
   recalculated from the new average entry.
+- **Chart of the selected trade (new in 1.8.0):** candles of the stock position you pick, above its workbench,
+  with volume, your entry, stop and target as lines, and a chip that says how fresh the prices are. Timeframes 1,
+  2, 3, 5, 10, 15 and 30 minutes, 1 hour, daily and weekly; studies VWAP (with 1, 2 or 3 deviation bands), EMA and
+  SMA, plus ATR and relative volume; price levels you draw yourself. Type any symbol in its box to chart a stock
+  you do not hold. The candles are Schwab's own 1-minute history, and the forming minute is built from the quotes
+  the app reads.
+  - **Drag the stop or the target** line to a new price: the drop only fills the price box and shows a Send chip,
+    and nothing goes to Schwab until you click Send (a fixed stop or a single target of the selected trade; never a
+    trailing stop).
+  - **Double-click a price** on the chart to put it in the stop box of the New trade ticket and the Pad. It is a
+    proposal, never an order.
+  - **One symbol, three places:** the chart, the Pad and the ticket follow the symbol you last typed in any of them.
+  - The **pop-out button** opens the same chart in its own window, to put on a second screen.
+- **Level 1 and position alerts (new in 1.8.0):** bid and ask with size, last, spread and day volume on the
+  workbench, with the age of the quote. Alerts for each open stock position: near the stop, near the target, +1R
+  reached, a volume surge on a finished 1-minute candle, and a rejection at a level (your target or entry, VWAP,
+  the high or low of the day, the prior day's high or low). They show on the page, can be spoken (Alert voice, in
+  the header), and can go to your own Telegram bot. Each rule can be switched off, and each position muted. Alerts
+  only tell you: they never send an order.
+- **Sign in to Schwab from the header:** the login pill counts down Schwab's 7-day sign-in and turns into a red
+  "Sign in to Schwab" button when it runs out; a click opens the sign-in in its own window.
+- **Ask / Bid offset (new in 1.8.0):** next to Ask and Bid on the New trade ticket, Partial and Add shares, a
+  small box takes a signed amount in dollars: `+0.05` on Ask is a limit five cents through the ask, `-0.02` on
+  Bid rests two cents under the bid. Stocks only, whole cents, at most 1.00 either way; each box remembers its
+  value. On the ticket, shares are sized from the offset price. On a partial or an add the limit still rests
+  3 seconds and what is left goes at market, so there the offset is not a lasting price cap.
+- **Bid+ and Ask- (new in 1.8.0):** two more price choices next to Mid, Ask and Bid, on the ticket, Partial and
+  Add shares. They sit inside the spread and scale with it: **Bid+** is the bid plus a quarter of the spread,
+  **Ask-** is the ask minus a quarter of the spread, never past the mid. On a 4 cent spread that is 1 cent, on a
+  40 cent spread 10 cents; on a 1 cent spread there is no room, so they are the plain bid and ask. Stocks only.
+  With no usable real-time quote the order is refused, it never goes to market instead. On a partial or an
+  add, the limit rests 3 seconds like Mid does and what is left then goes at market.
+- **Quick entry pad (new in 1.8.0):** a third always-on-top window (Pad, top right) with your own buttons and
+  your own shortcut keys. You type only the symbol and, if you want one, the stop price. The pad shows the bid,
+  ask, last and spread, your open P&L in dollars and R, today's realized P&L, and a chip for every open trade:
+  click a chip to pick the trade the position buttons act on.
+  - An **entry button** is one sentence you build from menus, for example "Buy, risk $500, at Mid, stop: pad
+    box, target 2R, key F1": buy or short, size by risk in dollars or by shares, price (Mid, Mkt, Bid, Ask, Bid+,
+    Ask-, or Ask / Bid with an offset), stop (the pad's stop box, a fixed distance, or none), Fixed or Auto B/E,
+    and one target in R, or two (half the shares at the first, the rest at the second). Stocks only.
+  - A **position button** takes a partial (a percent or a share count) at its own price, adds shares (an entry:
+    needs arming; Bid+ / Ask- follows the trade's side; keep the stop or keep the $ at risk), moves the stop to
+    break-even, sets a target or a trail in R, cancels the orders or closes. It works only on a trade you picked.
+  - Each button has a **Show** switch in the editor: a hidden button keeps its settings but is not on the pad and
+    its key does nothing. The **Chart** button opens the picked trade's chart in its own window.
+  - **Two presses by default:** a press shows the exact order (shares, limit, stop, target, risk); the same
+    button or key again within 6 seconds sends it. Esc, any other key, a change of symbol or stop, or leaving
+    the window drops it. The **One-click** switch sends on the first press instead; it warns when you switch it
+    on and is off again every time the window opens.
+  - **A button without a stop** is allowed (shares only, no target). It always shows the order with the risk
+    marked as undefined, and only a click on its red button sends it: never a key, never One-click.
+  - **Shortcut keys** are set per button (letters, digits, F1 to F10 except F5, alone or with Shift, Ctrl or Alt (Shift may join Ctrl or Alt, never Ctrl with Alt), except combinations Windows uses such as Ctrl+C or Alt+F4; never
+    Enter or Space). A key does exactly what the click does and sends a real order. Keys work only while the
+    Pad window has the focus and you are not typing in a box; the pad says "Keys ready" or why they are paused.
+    The main window has no shortcuts.
+  - Entries still need arming, and every pad order goes through the same checks as the New trade ticket, plus
+    one more: the server compares it with the saved button before it is sent. The wheel icon on each section opens
+    its editor (add, copy, delete and reorder buttons); Export and Import share a layout as text (read every button
+    and key of a layout you import).
+  - **Layouts:** List, Deck (large touch keys, for a tablet used as a touch screen) and Matrix (entry buttons in
+    named rows, the picked trade and its position keys at the right). The Layout button steps through them. On the
+    touch layouts a risk key shows about how many shares it would send.
+  - **Cancel keys:** "Cancel entries" cancels every entry still waiting for a fill, and each waiting entry has its
+    own Cancel button.
 - **Journal sync (new in 1.5.0):** send your trades to [Trading Journal AI](https://github.com/simonro/Trading-Journal-AI),
   a free, open-source journal that also runs on your computer. Each trade gets its notes (strategy, source,
   emotion, mistakes, entry and exit reasons, timed notes), its stop, target and close timeline, and its risk
@@ -112,7 +188,7 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   target, partials at the mid, market, ask or bid (the stop and target are rebuilt on the rest), cancel
   orders and close. On a trailing stop, a partial or a new target asks first: restart the trail from the
   current price, or keep the stop fixed at the level the trail reached.
-- **Floating windows:** small always-on-top Entry and Manage windows to keep next to your charts.
+- **Floating windows:** small always-on-top Entry, Manage, Pad and Chart windows to keep next to your charts.
 - **Market clock** with the session countdown (Schwab's calendar, holidays and early closes) and an
   optional spoken alert 10 minutes before the close if day trades are still open. Orders follow the
   same hours: on a market holiday, or after an early close (like the day after Thanksgiving), every
@@ -139,9 +215,45 @@ credit, breakeven, the most you can lose, the short leg's delta), both legs, and
 
 ![The spread ticket with a bull put spread planned](docs/screenshot-spread-ticket.png)
 
+**Chart.** The selected trade's candles with VWAP, its entry and stop lines (drag one to move it), and the
+price source in the header.
+
+![The chart of the selected position](docs/screenshot-chart.png)
+
+**Pad, Matrix layout.** Entry buttons in named rows on the left, the picked trade and its position keys on the
+right. Every button can have its own key.
+
+![The Pad window in its Matrix layout](docs/screenshot-pad.png)
+
 **Manage window.** The same controls in a small always-on-top window.
 
 ![The floating Manage window](docs/screenshot-manage-window.png)
+
+## Works better with Edge Scanner
+
+Schwab allows one live price stream per login. Edge Trader never opens it: it reads Schwab's quotes every 3
+seconds, which is plenty for P&L, Live R and every order. [Edge Scanner](https://github.com/simonro/edge-scanner),
+a free scanner by the same author, holds that stream when it runs on Schwab data, and from its version 1.3.9 it
+can pass live prices to Edge Trader on the same computer.
+
+| | Without Edge Scanner | With Edge Scanner |
+|---|---|---|
+| Chart, current candle | moves every 3 s | every trade |
+| Level 1 last price | every 3 s | every trade |
+| Near stop, near target, +1R alerts | about 3 to 6 s | about 1 s |
+| Rejection alerts | after the 1-minute candle | as it happens |
+| P&L and Live R | every 3 s | every 3 s (no change) |
+
+1. Install Edge Scanner and set it to Schwab data (`DATA_PROVIDER=schwab`). It signs in with the same Schwab app
+   and login, so there is nothing new to set up at Schwab.
+2. Start it. Edge Trader looks for it on `127.0.0.1`, ports 7787 and 7777, once a minute.
+3. When it is found, click **Connect** next to the Quotes chip in the header. The chip then reads "Quotes · live".
+
+Live prices cover up to 10 symbols at a time, your open positions first. The scanner never sees an order, and
+Edge Trader never sends one through it. Disconnect from the same window; `EDGE_WATCH_RELAY` in `.env` fixes the
+address instead.
+
+![The Get live quotes window](docs/screenshot-live-quotes.png)
 
 ## Your Schwab app
 
@@ -211,6 +323,8 @@ folder across, run `setup.bat` once, then `launch.bat`.
 | `SCHWAB_ENV_FILE` | Read the keys from another app's `.env`, to share one Schwab sign-in between apps. |
 | `COMPANION_PORT` | The local port. Default `8770`. |
 | `EDGE_TRADER_NO_UPDATE_CHECK` | `1` turns off the daily check for a newer release. |
+| `EDGE_TELEGRAM_TOKEN`, `EDGE_TELEGRAM_CHAT` | Your own Telegram bot and chat, for position alerts. Then switch "Send alerts to Telegram" on in Alerts. |
+| `EDGE_WATCH_RELAY` | A fixed address for Edge Scanner's live prices, for example `http://127.0.0.1:7787`. Without it, Edge Trader finds the scanner by itself. |
 
 ## Good to know
 
@@ -248,6 +362,9 @@ folder across, run `setup.bat` once, then `launch.bat`.
   It also means an **Add shares** order drops your stop and target while it fills: the position has no
   stop at Schwab until the add fills and the new stop goes on (usually about a second: a limit add rests
   at most 3 seconds, then the rest goes at market).
+- **The chart and the alerts are a picture, not a signal.** Candles come from Schwab's price history (for the
+  stock on screen about once a minute, other held stocks every 5 minutes); without Edge Scanner a rejection alert
+  waits for Schwab's 1-minute candle. A delayed or missing quote is labeled as such, never shown as live.
 - **Planned risk is not maximum loss:** a stop becomes a market order when it triggers and can fill
   past its price on a gap or a halt.
 - **Recording mode:** `.venv\Scripts\python.exe -m companion --private` hides positions carried from

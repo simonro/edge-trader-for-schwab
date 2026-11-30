@@ -403,3 +403,54 @@ def test_typed_limit_on_an_option_grid():
     assert p.ok and p.limit == Decimal("0.80")
     assert "0.05 steps" in _opt(entry="limit", limit_price="0.82", ticks=OPT_NICKEL, stop="0.50",
                                 bid="0.75", ask="0.85").errors[0]
+
+
+def test_ask_and_bid_offsets_move_the_limit_and_the_sizing():
+    q = dict(stop="336.00", risk=500, r_multiple=2, bid="338.70", ask="338.80")
+    a = plan("BRVO", "LONG", entry="ask", entry_offset="0.05", **q)
+    assert a.ok and a.limit == Decimal("338.85") and a.entry_offset == Decimal("0.05")
+    assert a.qty == int(Decimal(500) / (Decimal("338.85") - Decimal("336.00")))      # sized at the offset price
+    assert a.as_dict()["entry_offset"] == 0.05 and bracket_order(a)["price"] == "338.85"
+    assert plan("BRVO", "LONG", entry="bid", entry_offset="-0.02", **q).limit == Decimal("338.68")
+    s = dict(q, stop="341.00")
+    assert plan("BRVO", "SHORT", entry="bid", entry_offset="-0.05", **s).limit == Decimal("338.65")
+    assert plan("BRVO", "SHORT", entry="ask", entry_offset=0.1, **s).limit == Decimal("338.90")
+    # no offset, blank and 0 are the literal price; other entries ignore the offset
+    for off in (None, "", 0, "0.00"):
+        assert plan("BRVO", "LONG", entry="ask", entry_offset=off, **q).limit == Decimal("338.80")
+    assert plan("BRVO", "LONG", entry="mid", entry_offset="0.05", **q).limit == Decimal("338.75")
+    m = plan("BRVO", "LONG", entry="mid", entry_offset="junk", **q)
+    assert m.ok and m.entry_offset == 0
+    # the click locks the displayed price: the offset is still validated and reported
+    lk = plan("BRVO", "LONG", entry="ask", entry_offset="0.05", limit_override="338.85", **q)
+    assert lk.ok and lk.limit == Decimal("338.85") and lk.entry_offset == Decimal("0.05")
+    assert not plan("BRVO", "LONG", entry="ask", entry_offset="junk", limit_override="338.85", **q).ok
+
+
+def test_offset_rules_refuse_instead_of_rounding():
+    q = dict(stop="336.00", risk=500, r_multiple=2, bid="338.70", ask="338.80")
+    for bad, word in (("1.01", "within"), ("-1.01", "within"), ("0.005", "whole cents"), ("abc", "not a number"),
+                      ("nan", "not a number"), ("inf", "not a number")):
+        p = plan("BRVO", "LONG", entry="ask", entry_offset=bad, **q)
+        assert not p.ok and word in p.errors[0], (bad, p.errors)
+    assert plan("BRVO", "LONG", entry="ask", entry_offset="1.00", **q).limit == Decimal("339.80")
+    # options have no offset: refused, not dropped
+    o = plan("AAPL  261120C00230000", "LONG", "2.00", 500, 2, "3.10", "3.20", entry="ask", entry_offset="0.05",
+             asset="OPTION", multiplier=100)
+    assert not o.ok and "stocks only" in o.errors[0]
+    assert plan("AAPL  261120C00230000", "LONG", "2.00", 500, 2, "3.10", "3.20", entry="ask", entry_offset=0,
+                asset="OPTION", multiplier=100).ok
+    # a stop the offset price would cross, and a price at or below zero
+    assert not plan("BRVO", "LONG", entry="bid", entry_offset="-1.00", stop="338.00", risk=500, r_multiple=2,
+                    bid="338.70", ask="338.80").ok
+    z = plan("PNY", "SHORT", "0.9000", 50, 2, "0.5000", "0.5100", entry="bid", entry_offset="-0.50")
+    assert not z.ok
+
+
+def test_offset_on_a_sub_dollar_quote_lands_on_the_penny_grid_above_a_dollar():
+    # ask 0.9955 + 0.01 = 1.0055 is not a price above $1: the buy limit rounds up to the next cent
+    p = plan("PNY", "LONG", "0.9000", 50, 2, "0.9950", "0.9955", entry="ask", entry_offset="0.01")
+    assert p.ok and p.limit == Decimal("1.01") and bracket_order(p)["price"] == "1.01"
+    assert p.per_share == Decimal("1.01") - Decimal("0.9000")
+    s = plan("PNY", "SHORT", "1.2000", 50, 2, "0.9950", "0.9955", entry="bid", entry_offset="0.01")
+    assert s.ok and s.limit == Decimal("1.00")                                        # a sell limit rounds down

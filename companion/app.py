@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,8 +24,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__
+from .bracket import price_offset
 from .poller import Poller
-from .trading import OCC_RE, Trader
+from .trading import OCC_RE, Trader, quote_fields
 from .view import private_view
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -74,6 +78,11 @@ async def lifespan(_app: FastAPI):
         threading.Thread(target=lambda: UPDATE.update({"info": update_check.check()}), daemon=True).start()
     yield
     poller.stop()
+    for fn in getattr(app.state, "on_stop", []):      # optional features say goodbye (watch: "alerts are off")
+        try:
+            fn()
+        except Exception:
+            logging.getLogger("companion").exception("shutdown hook failed")
 
 
 app = FastAPI(title="Edge Trader for Schwab", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -162,7 +171,7 @@ def icon_png():
 
 
 # Shared by the main page and the floating windows (they run in different browsers, so
-# localStorage is not shared): the selected position and the UI preferences (hotkeys, partial mode).
+# localStorage is not shared): the selected position and the UI preferences (partial mode, offsets).
 UI = {"sel": None, "sel_seq": 0, "prefs_rev": 0}
 UPDATE: dict = {"info": None}        # a newer release on GitHub, if any (notify only)
 
@@ -197,7 +206,21 @@ def ui_prefs_get():
 async def ui_prefs_set(request: Request):
     _guard(request)
     body = await request.json()
-    prefs = {k: body[k] for k in ("hotkeys", "partMode") if k in body}
+    prefs = {}
+    if "partMode" in body:
+        if body["partMode"] not in ("mid", "market", "ask", "bid", "bidplus", "askminus"):
+            raise HTTPException(400, "partMode must be mid, market, ask, bid, bidplus or askminus")
+        prefs["partMode"] = body["partMode"]
+    if "offsets" in body:
+        # Ask / Bid price offsets in dollars per row type: stocks, whole cents, within a dollar.
+        v = body["offsets"]
+        ok = isinstance(v, dict) and set(v) == {"ticket", "partial", "add"} and all(
+            isinstance(r, dict) and set(r) == {"ask", "bid"} and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and price_offset(x)[1] is None
+                for x in r.values()) for r in v.values())
+        if not ok:
+            raise HTTPException(400, "offsets must be ticket / partial / add with ask and bid in whole cents within 1.00")
+        prefs["offsets"] = {row: {m: round(float(x), 2) for m, x in r.items()} for row, r in v.items()}
     if "riskChoices" in body:
         try:
             vals = [round(float(v), 2) for v in body["riskChoices"]][:4]
@@ -215,6 +238,8 @@ async def ui_prefs_set(request: Request):
             raise HTTPException(400, "nostopOk must be a small map of strings")
         prefs["nostopOk"] = v
     cur = ui_prefs_get()
+    for old in ("hotkeys", "hotkeysOn"):          # main-page shortcuts were removed: keys live in the pad layout
+        cur.pop(old, None)
     cur.update(prefs)
     trader.store.set_setting("ui_prefs", json.dumps(cur))
     UI["prefs_rev"] += 1
@@ -225,12 +250,23 @@ async def ui_prefs_set(request: Request):
 async def floating_open(request: Request):
     """Open a floating Entry or Manage window (a separate windowless process)."""
     _guard(request)
-    kind = (await request.json()).get("kind")
-    if kind not in ("entry", "manage"):
-        raise HTTPException(400, "kind must be entry or manage")
+    body = await request.json()
+    kind = body.get("kind")
+    if kind not in ("entry", "manage", "pad", "charts", "chart") or (kind == "pad" and "pad" not in FEATURES) or (
+            kind in ("charts", "chart") and "charts" not in FEATURES):
+        raise HTTPException(400, "kind must be entry, manage, pad or chart")
+    if kind == "charts" and not getattr(app.state, "chart_windows", False):
+        raise HTTPException(400, "Charts windows are switched off in this version")
+    args = [kind]
+    if kind == "charts":
+        # Up to four Charts windows, each with its own layout and its own place on screen.
+        win = body.get("win", 1)
+        if isinstance(win, bool) or win not in (1, 2, 3, 4):
+            raise HTTPException(400, "a Charts window is numbered 1 to 4")
+        args.append(str(win))
     exe = Path(sys.executable)
     pyw = exe.with_name("pythonw.exe")
-    subprocess.Popen([str(pyw if pyw.exists() else exe), "-m", "companion.floating", kind],
+    subprocess.Popen([str(pyw if pyw.exists() else exe), "-m", "companion.floating", *args],
                      cwd=str(Path(__file__).resolve().parent.parent))
     return {"ok": True}
 
@@ -248,6 +284,54 @@ async def ticket_plan(request: Request):
         return JSONResponse({"ok": False, "errors": [f"{e}"[:300]]}, status_code=200)
 
 
+LOOKUPS: dict[str, float] = {}       # symbol -> when a ticket or the Pad last looked it up (monotonic)
+LOOKUP_KEEP = 30.0                   # seconds a looked-up symbol stays in the batched quote read
+# Only a plain stock, ETF or index symbol joins the read that every position's quote depends on.
+LOOKUP_RE = re.compile(r"^(?:[A-Z]{1,5}(?:[./][A-Z]{1,2})?|\$[A-Z]{1,6}(?:\.[A-Z]{1,2})?)$")
+BATCH_FRESH = 4.0                    # seconds: an older batched quote is not used for a lookup
+EXTRA_QUOTES: list = []              # optional packages add () -> symbols for the batched quote read
+# Symbols typed in a ticket or the Pad lately: the charts read their candles ahead, so the chart of a
+# position is already full when the position opens (otherwise its first history read waits behind the
+# entry's own order traffic). A few symbols, a few minutes.
+WARM: dict[str, float] = {}
+WARM_KEEP = 600.0
+WARM_MAX = 4
+
+
+def _warm_symbols() -> list[str]:
+    now = time.monotonic()
+    for s in [s for s, t in list(WARM.items()) if now - t > WARM_KEEP]:
+        WARM.pop(s, None)
+    return [s for s, _ in sorted(list(WARM.items()), key=lambda x: -x[1])[:WARM_MAX]]
+
+
+def _extra_quote_symbols() -> list[str]:
+    """Symbols added to the poller's one batched quote read: what the charts show, then recent lookups."""
+    now = time.monotonic()
+    for s in [s for s, t in list(LOOKUPS.items()) if now - t > LOOKUP_KEEP]:     # a request may add one meanwhile
+        LOOKUPS.pop(s, None)
+    out: list[str] = []
+    for fn in EXTRA_QUOTES:
+        out += list(fn())
+    return list(dict.fromkeys([*out, *list(LOOKUPS)]))
+
+
+def _batched_quote(sym: str):
+    """(the symbol's entry of the poller's last quote read, its age in seconds), or (None, None).
+    Only a read that was really sent, asked for this symbol and is under BATCH_FRESH old counts: with
+    nothing to quote the poller sends no request and still holds its last, old answer."""
+    read = getattr(poller, "quotes_read", None)
+    entry = (getattr(poller, "quotes", None) or {}).get(sym)
+    if not read or sym not in read[1] or not isinstance(entry, dict) or not entry.get("quote"):
+        return None, None
+    age = time.monotonic() - read[0]
+    return (entry, round(age, 1)) if 0 <= age <= BATCH_FRESH else (None, None)
+
+
+if not DEMO:
+    poller.extra_quotes = _extra_quote_symbols
+
+
 @app.post("/api/ticket/lookup")
 async def ticket_lookup(request: Request):
     """Company name and last price, so you can confirm the symbol before anything else."""
@@ -255,6 +339,15 @@ async def ticket_lookup(request: Request):
     sym = str((await request.json()).get("symbol") or "").strip().upper()
     if not sym or (len(sym) > 10 and not OCC_RE.match(sym)):      # a stock, or an OCC option symbol
         return {"found": False, "symbol": sym}
+    if LOOKUP_RE.match(sym):
+        # A symbol looked up again and again (a ticket or the Pad with the focus asks every 5 s) joins
+        # the poller's one batched quote read, and this answer then comes from that read: no request
+        # of its own. Only this display lookup: a plan, a submit and every order action read fresh.
+        LOOKUPS[sym] = time.monotonic()
+        WARM[sym] = time.monotonic()
+        entry, age = _batched_quote(sym)
+        if entry is not None:
+            return {**quote_fields(sym, entry), "quote_age_s": age}
     try:
         return await run_in_threadpool(trader.quote, sym, 2.0)
     except Exception as e:
@@ -299,7 +392,26 @@ async def ticket_preview(request: Request):
 @app.post("/api/ticket/submit")
 async def ticket_submit(request: Request):
     _guard(request)
-    return await run_in_threadpool(trader.submit, await request.json(), poller._merged_orders(), set(poller.terminal))
+    body = await request.json()
+    # A pad button's order: the pad package checks it against the SAVED button before it is sent. A ticket
+    # id the store already knows is a question about an order that went out ("Ask again"): it skips the
+    # check and gets the recorded answer from trader.submit, which never sends a known ticket twice.
+    from_pad = isinstance(body, dict) and "pad" in body
+    known = from_pad and bool(trader.store.get_ticket(str(body.get("ticket_id") or "")))
+    if from_pad and not known:
+        check = getattr(app.state, "pad_check", None)
+        err = check(body) if check else "The pad is not part of this build. Nothing was sent."
+        if err:
+            return {"ok": False, "error": err}
+    try:
+        r = await run_in_threadpool(trader.submit, body, poller._merged_orders(), set(poller.terminal))
+    except BaseException:
+        if from_pad and not known:
+            app.state.pad_done(body, True)        # unclear: keep the button + symbol held
+        raise
+    if from_pad and not known:
+        app.state.pad_done(body, isinstance(r, dict) and bool(r.get("ok") or r.get("status") in ("UNKNOWN", "SENDING")))
+    return r
 
 
 @app.post("/api/ticket/cancel")
@@ -335,13 +447,55 @@ async def position_close(request: Request):
                                    set(poller.terminal), body.get("confirm_leg") is True)
 
 
+def expect_mismatch(pos: dict | None, expect, kind: str) -> str | None:
+    """A stop or target move sent from a chart carries what the line was dragged on: the position
+    (side, open time, size) and the price the line had. None when the dashboard's position still is
+    exactly that, else the sentence the page shows; nothing is sent then. This only ever refuses."""
+    if not isinstance(expect, dict) or expect.get("kind") != kind:
+        return "Nothing sent: the chart's request could not be read."
+    if pos is None:
+        return "Nothing sent: this position is not open any more."
+    if not pos.get("opened") or pos.get("opened") != expect.get("opened") or pos.get("side") != expect.get("side"):
+        return "Nothing sent: this is not the position the line was dragged on."
+    try:
+        qty, was = float(expect.get("qty")), float(expect.get("from"))
+    except (TypeError, ValueError):
+        return "Nothing sent: the chart's request could not be read."
+    if not (math.isfinite(qty) and math.isfinite(was)):
+        return "Nothing sent: the chart's request could not be read."
+    if abs(abs(float(pos.get("qty") or 0)) - qty) > 1e-9:
+        return "Nothing sent: the position's size changed since the line was dragged."
+    if pos.get("trail"):
+        return "Nothing sent: this position has a trailing stop. Change it in the workbench."
+    targets = pos.get("targets_all") or []
+    if expect["kind"] == "stop":
+        now = pos.get("stop_price")
+    else:
+        if len(targets) != 1:
+            return "Nothing sent: the chart only moves a single target. Use the workbench."
+        now = targets[0].get("price")
+    if now is None or abs(float(now) - was) > 1e-9:
+        return f"Nothing sent: the {expect['kind']} is not at {was:g} any more."
+    return None
+
+
+def _position(sym: str) -> dict | None:
+    return next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
+
+
 @app.post("/api/position/move_stop")
 async def position_move_stop(request: Request):
-    """Move the position's stop(s) to a price, or to break-even with {"be": true}."""
+    """Move the position's stop(s) to a price, or to break-even with {"be": true}. "expect" (a move
+    dragged on a chart): refused unless the position and its stop still are what the chart showed."""
     _guard(request)
     body = await request.json()
     sym = str(body.get("symbol") or "").upper().strip()
     price = body.get("stop")
+    expect = body.get("expect") if "expect" in body else None
+    if "expect" in body:
+        why = expect_mismatch(_position(sym), expect, "stop")
+        if why or body.get("be"):
+            return {"ok": False, "symbol": sym, "error": why or "Nothing sent: the chart's request could not be read."}
     if body.get("be"):
         pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
         price = ((pos.get("r") or {}).get("entry") or pos.get("avg_price")) if pos else None
@@ -351,7 +505,8 @@ async def position_move_stop(request: Request):
         float(price)
     except (TypeError, ValueError):
         return {"ok": False, "symbol": sym, "error": "Enter a stop price."}
-    return await run_in_threadpool(trader.move_stop, sym, price, poller._merged_orders(), set(poller.terminal))
+    # expect goes on to the trader, which checks it again on its own fresh read of the position and orders.
+    return await run_in_threadpool(trader.move_stop, sym, price, poller._merged_orders(), set(poller.terminal), expect)
 
 
 @app.post("/api/position/partial")
@@ -365,7 +520,8 @@ async def position_partial(request: Request):
     prior = ((pos or {}).get("trail") or {}).get("level")
     return await run_in_threadpool(trader.take_partial, sym, body.get("pct"), body.get("shares"),
                                    poller._merged_orders(), set(poller.terminal), body.get("mode") or "mid", prior,
-                                   body.get("confirm_leg") is True, _trail_choice(body), (pos or {}).get("trail"))
+                                   body.get("confirm_leg") is True, _trail_choice(body), (pos or {}).get("trail"),
+                                   body.get("offset"), body.get("only_part") is True)
 
 
 @app.post("/api/position/add")
@@ -378,7 +534,7 @@ async def position_add(request: Request):
     pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
     return await run_in_threadpool(trader.add_shares, sym, body.get("shares"), body.get("mode") or "mid",
                                    body.get("stop_mode") or "price", poller._merged_orders(), set(poller.terminal),
-                                   (pos or {}).get("opened"))
+                                   (pos or {}).get("opened"), body.get("offset"))
 
 
 @app.post("/api/position/set_target")
@@ -391,10 +547,16 @@ async def position_set_target(request: Request):
     r = body.get("r")
     # R only from the ticket that opened THIS position (the row's Live R basis), never an older one.
     pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
+    if "expect" in body:
+        # A target dragged on a chart: refused unless the position and its target still are what the
+        # chart showed, and never by R (a dragged line is a price).
+        why = expect_mismatch(pos, body.get("expect"), "target")
+        if why or r:
+            return {"ok": False, "symbol": sym, "error": why or "Nothing sent: the chart's request could not be read."}
     return await run_in_threadpool(trader.set_target, sym, body.get("price"), float(r) if r else None,
                                    poller._merged_orders(), set(poller.terminal), pos and pos.get("r"),
                                    ((pos or {}).get("trail") or {}).get("level"), _trail_choice(body),
-                                   (pos or {}).get("trail"))
+                                   (pos or {}).get("trail"), body.get("expect") if "expect" in body else None)
 
 
 def _trail_choice(body: dict) -> dict | None:
@@ -420,8 +582,8 @@ async def position_trail(request: Request):
 
 
 # Optional features (companion/journal, companion/spreads; a build may leave a feature out) add their own
-# endpoints and name the page scripts the dashboard loads for them. The journal goes first: its
-# /features/journal.js route must come before the spreads' /features/{name}.js.
+# endpoints and name the page scripts the dashboard loads for them. The spreads go last: every other
+# /features/<name>.js route must come before the spreads' /features/{name}.js.
 try:
     from .journal import routes as _journal_routes
 except ImportError:
@@ -430,7 +592,29 @@ try:
     from .spreads import routes as _feature_routes
 except ImportError:
     _feature_routes = None
+try:
+    from .pad import routes as _pad_routes
+except ImportError:
+    _pad_routes = None
+try:
+    from .watch import routes as _watch_routes
+except ImportError:
+    _watch_routes = None
+try:
+    from .charts import routes as _charts_routes
+except ImportError:
+    _charts_routes = None
+
+
+
+def _bump_prefs() -> None:
+    UI["prefs_rev"] += 1
+
+
 FEATURES = (_journal_routes.register(app, poller.store, _guard, demo=DEMO) if _journal_routes else []) + (
+    _pad_routes.register(app, trader, _guard, _bump_prefs, demo=DEMO) if _pad_routes else []) + (
+    _watch_routes.register(app, poller, _guard, private=PRIVATE, demo=DEMO) if _watch_routes else []) + (
+    _charts_routes.register(app, poller, _guard, EXTRA_QUOTES, demo=DEMO, warm=_warm_symbols) if _charts_routes else []) + (
     _feature_routes.register(app, trader, poller, _guard, demo=DEMO) if _feature_routes else [])
 
 

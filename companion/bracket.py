@@ -26,6 +26,7 @@ MAX_CONTRACTS = 100
 MAX_NOTIONAL = Decimal("250000")
 WIDE_SPREAD = Decimal("0.10")        # an option spread wider than 10% of its mid gets a warning
 MIN_STOP_TICKS = 2
+MAX_PRICE_OFFSET = Decimal("1.00")   # Ask / Bid +/- at most a dollar, in whole cents, stocks only
 
 
 # Price grids ("ticks" profiles). Stocks: pennies from $1, 1/100 cent below. Options (exchange
@@ -97,6 +98,7 @@ class Plan:
     qty1: int = 0
     target1: Decimal = Decimal(0)
     entry: str = "cross"                  # mid | bid | ask | market | cross
+    entry_offset: Decimal = Decimal(0)    # signed $ added to a literal bid / ask entry (stocks)
     stop_type: str = "fixed"              # fixed | autobe | trail
     trail: dict | None = None             # {"offset": Decimal, "link": VALUE|PERCENT, "basis": MARK|...}
     trail_start: Decimal = Decimal(0)     # where the trail starts if the entry fills at the limit
@@ -155,7 +157,7 @@ class Plan:
             "split": float(self.split), "t1_r": float(self.t1_r), "qty1": self.qty1,
             "qty2": self.qty - self.qty1 if self.qty1 else 0,
             "target1": f(self.target1) if self.target1 else None,
-            "entry": self.entry, "market": self.market, "stop_type": self.stop_type,
+            "entry": self.entry, "entry_offset": float(self.entry_offset), "market": self.market, "stop_type": self.stop_type,
             "trail": ({"offset": float(self.trail["offset"]), "link": self.trail["link"], "basis": self.trail["basis"]}
                       if self.trail else None),
             "trail_start": f(self.trail_start) if self.trail_start else None, "warnings": self.warnings,
@@ -178,6 +180,103 @@ def _price(v) -> Decimal | None:
         return Decimal(str(v).strip())
     except Exception:
         return Decimal("NaN")
+
+
+def price_offset(value, asset: str | None = "EQUITY") -> tuple[Decimal, str | None]:
+    """A signed offset in dollars for an Ask / Bid price ("Ask +0.05"). Returns (offset, error).
+    Blank or 0 is no offset. Stocks only, whole cents, at most MAX_PRICE_OFFSET either way: a
+    bad value is an error, never rounded or dropped."""
+    if value is None or str(value).strip() == "":
+        return Decimal(0), None
+    try:
+        v = Decimal(str(value).strip())
+    except Exception:
+        return Decimal(0), "price offset is not a number"
+    if not v.is_finite():
+        return Decimal(0), "price offset is not a number"
+    if v == 0:
+        return Decimal(0), None
+    if (asset or "EQUITY").upper() != "EQUITY":
+        return Decimal(0), "a price offset is for stocks only"
+    if abs(v) > MAX_PRICE_OFFSET:
+        return Decimal(0), f"price offset must be within {MAX_PRICE_OFFSET} either way"
+    if v != v.quantize(_C1):
+        return Decimal(0), "price offset must be in whole cents"
+    return v.quantize(_C1), None
+
+
+def offset_price(base: Decimal, offset: Decimal, rounding: str, ticks: str = EQUITY) -> Decimal:
+    """A bid / ask plus its offset, back on the price grid (a sub-$1 quote plus cents can cross $1)."""
+    return _to_tick(base + offset, rounding, ticks) if offset else base
+
+
+INSIDE_MODES = ("bidplus", "askminus")
+INSIDE_FRACTION = 4                  # Bid+ / Ask- step a quarter of the spread inside the quote
+MODE_TXT = {"bidplus": "Bid+", "askminus": "Ask-", "mid": "mid", "bid": "bid", "ask": "ask", "market": "market"}
+
+
+def _grid_quote(bid: Decimal, ask: Decimal, ticks: str) -> tuple[Decimal, Decimal] | None:
+    """The bid rounded down and the ask rounded up to the price grid; None for no usable quote."""
+    if not (bid.is_finite() and ask.is_finite()) or bid <= 0 or ask < bid:
+        return None
+    b, a = _to_tick(bid, ROUND_FLOOR, ticks), _to_tick(ask, ROUND_CEILING, ticks)
+    return (b, a) if b > 0 else None
+
+
+def inside_price(bid: Decimal, ask: Decimal, mode: str, ticks: str = EQUITY) -> Decimal | None:
+    """Bid+ / Ask-: a quarter of the spread inside the quote, on the price grid.
+    Bid+ = bid + step, Ask- = ask - step, step = spread / 4 rounded DOWN to whole ticks, at least
+    one tick and never past the mid. A spread with no room (under 2 ticks, or a quote that
+    straddles the $1 grid change) gives the plain bid / ask. None when the quote is not usable
+    (missing side, crossed): the caller refuses, it never falls back to another price."""
+    g = _grid_quote(bid, ask, ticks)
+    if g is None or mode not in INSIDE_MODES:
+        return None
+    b, a = g
+    t = tick(b, ticks)
+    n = int((a - b) / t) if tick(a, ticks) == t else 0
+    step = min(max(1, n // INSIDE_FRACTION), n // 2) if n >= 2 else 0
+    return b + step * t if mode == "bidplus" else a - step * t
+
+
+def inside_ok(limit: Decimal, bid: Decimal, ask: Decimal, mode: str, long: bool, ticks: str = EQUITY) -> bool:
+    """A Bid+ / Ask- limit shown earlier, checked against a newer quote: False when it is now MORE
+    aggressive than the mode allows. A buy at Bid+ may not be above the true mid (not a rounded
+    one: on a 1-tick spread the rounded mid IS the ask); a buy at Ask- may not reach the ask while
+    the spread has room (2 ticks or more). Sells mirror it. Less aggressive is fine: it only rests."""
+    g = _grid_quote(bid, ask, ticks)
+    if g is None:
+        return False
+    b, a = g
+    t = tick(b, ticks)
+    room = tick(a, ticks) == t and int((a - b) / t) >= 2
+    mid = (b + a) / 2
+    if long:
+        return limit <= (mid if mode == "bidplus" else (a - t if room else a)) or limit <= b
+    return limit >= (mid if mode == "askminus" else (b + t if room else b)) or limit >= a
+
+
+def quote_limit(entry: str, long: bool, bid: Decimal, ask: Decimal, ticks: str = EQUITY,
+                offset: Decimal = Decimal(0)) -> Decimal | None:
+    """The entry limit of a price mode on this quote. ONE place for the ticket and the pad."""
+    if entry in ("cross", "market"):
+        return (_to_tick(ask * (1 + ENTRY_OFFSET), ROUND_CEILING, ticks) if long
+                else _to_tick(bid * (1 - ENTRY_OFFSET), ROUND_FLOOR, ticks))
+    if entry == "mid":   # rounded toward a fill
+        return _to_tick((bid + ask) / 2, ROUND_CEILING if long else ROUND_FLOOR, ticks)
+    if entry in INSIDE_MODES:
+        return inside_price(bid, ask, entry, ticks)
+    # Literal bid / ask, put on a valid tick BEFORE sizing (a sub-penny quote would otherwise
+    # be sized at one price and sent at another): the bid rounds down, the ask up.
+    if entry == "bid":
+        return offset_price(_to_tick(bid, ROUND_FLOOR, ticks), offset, ROUND_FLOOR, ticks)
+    return offset_price(_to_tick(ask, ROUND_CEILING, ticks), offset, ROUND_CEILING, ticks)
+
+
+def offset_txt(offset) -> str:
+    """" +0.05" / " -0.02" for labels and logs; empty for no offset."""
+    o = Decimal(str(offset or 0))
+    return f" {'+' if o > 0 else '-'}{abs(o):.2f}" if o else ""
 
 
 TRAIL_BASES = ("MARK", "LAST", "BID", "ASK")
@@ -237,7 +336,7 @@ def stop_leg(spec, legs: list[dict], duration: str = "DAY", ticks: str = EQUITY)
 def plan(symbol: str, side: str, stop, risk, r_multiple, bid, ask, split=0, t1_r=1, entry="cross",
          target_price=None, t1_price=None, stop_type="fixed", trail_unit="R", trail_value=1,
          trail_basis="MARK", limit_override=None, asset="EQUITY", multiplier=1, ticks=None,
-         size_mode="risk", qty=None, target=True, limit_price=None) -> Plan:
+         size_mode="risk", qty=None, target=True, limit_price=None, entry_offset=None) -> Plan:
     """Size a bracket. Never moves the user's prices: an off-tick stop or target is an error, not rounded.
 
     split > 0 makes it a two-target entry: floor(qty x split) shares exit at target 1, the runner
@@ -257,6 +356,10 @@ def plan(symbol: str, side: str, stop, risk, r_multiple, bid, ask, split=0, t1_r
 
     entry="limit" sends the entry at the user's own limit_price (on the instrument's grid, never
     rounded); it does not follow the quote. A buy limit at or above the ask fills at once.
+
+    entry_offset (stocks, entry "ask" or "bid" only) is added to that literal price: ask +0.05 is
+    a limit five cents through the ask. Shares are sized from the offset price. Other entries
+    ignore it.
     """
     side = side.upper()
     stop_v = _price(stop)
@@ -280,12 +383,20 @@ def plan(symbol: str, side: str, stop, risk, r_multiple, bid, ask, split=0, t1_r
     if side not in ("LONG", "SHORT"):
         p.errors.append("side must be LONG or SHORT")
         return p
-    if p.entry not in ("mid", "bid", "ask", "market", "cross", "limit"):
-        p.errors.append("entry must be mid, bid, ask, limit, market or cross")
+    if p.entry not in ("mid", "bid", "ask", "market", "cross", "limit") + INSIDE_MODES:
+        p.errors.append("entry must be mid, bid, ask, Bid+, Ask-, limit, market or cross")
+        return p
+    if p.entry in INSIDE_MODES and p.option:
+        p.errors.append("Bid+ and Ask- are for stocks: pick Mid, Ask or Bid")
         return p
     if p.option and p.entry in ("market", "cross"):
         p.errors.append("options enter with a limit: pick Mid, Ask or Bid")
         return p
+    if p.entry in ("bid", "ask"):
+        p.entry_offset, err = price_offset(entry_offset, p.asset)
+        if err:
+            p.errors.append(err)
+            return p
     if p.size_mode not in ("risk", "qty"):
         p.errors.append("size must be by risk or by quantity")
         return p
@@ -343,15 +454,12 @@ def plan(symbol: str, side: str, stop, risk, r_multiple, bid, ask, split=0, t1_r
             p.errors.append(f"limit must be a valid price in {f(tick(lp if lp.is_finite() and lp > 0 else Decimal(1), tk))} steps")
             return p
         p.limit = lp
-    elif p.entry in ("cross", "market"):
-        p.limit = (_to_tick(p.ask * (1 + ENTRY_OFFSET), ROUND_CEILING, tk) if long
-                   else _to_tick(p.bid * (1 - ENTRY_OFFSET), ROUND_FLOOR, tk))
-    elif p.entry == "mid":   # rounded toward a fill
-        p.limit = _to_tick((p.bid + p.ask) / 2, ROUND_CEILING if long else ROUND_FLOOR, tk)
     else:
-        # Literal bid / ask, put on a valid tick BEFORE sizing (a sub-penny quote would otherwise
-        # be sized at one price and sent at another): the bid rounds down, the ask up.
-        p.limit = _to_tick(p.bid, ROUND_FLOOR, tk) if p.entry == "bid" else _to_tick(p.ask, ROUND_CEILING, tk)
+        lim = quote_limit(p.entry, long, p.bid, p.ask, tk, p.entry_offset)
+        if lim is None or lim <= 0:
+            p.errors.append(f"no usable quote for a {MODE_TXT.get(p.entry, p.entry)} price")
+            return p
+        p.limit = lim
     if p.stop:
         if long:
             if p.stop >= p.bid:

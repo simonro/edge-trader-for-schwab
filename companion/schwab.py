@@ -103,8 +103,8 @@ def make_client(allowed: frozenset[str] = _ALLOWED) -> ReadOnlyClient:
     left = auth_hours_left()
     if left is None or left < SAFETY_HOURS:
         raise AuthExpired(
-            "Schwab login expired or expiring. Run login.bat (python -m companion.login), "
-            "then restart Edge Trader.")
+            "Schwab login expired or expiring. Click Sign in to Schwab (top right) or run login.bat "
+            "(python -m companion.login). Edge Trader reconnects by itself within 30 s, no restart.")
     import schwabdev
 
     def _no_prompt(*_a, **_k):
