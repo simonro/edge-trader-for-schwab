@@ -585,7 +585,12 @@ window.EdgeChart = (() => {
         if (studyLines() && !a.reset) { C.key = null; return; }           // new lines need their whole history: asked next time
         const first = !C.rows.length;
         if (take(a)) draw();
-        if (first && C.rows.length) C.chart.timeScale().scrollToRealTime();
+        if (first && C.rows.length) {
+          // A new symbol or timeframe: fit its prices. A price axis dragged earlier switches auto scaling
+          // off, and it would otherwise keep the old symbol's range (its candles off screen).
+          C.chart.priceScale("right").applyOptions({autoScale: true});
+          C.chart.timeScale().scrollToRealTime();
+        }
         setLevels(a.levels);
         setOrderLines(position);
         C.okAt = Date.now();                                            // answered AND drawn
