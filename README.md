@@ -279,9 +279,15 @@ steps with a video):
 ## Quick start
 
 Requirements: Windows 10 or 11 and [Python 3.11 or newer](https://www.python.org/downloads/)
-(tick "Add python.exe to PATH" when installing). Mac and Linux work with the manual steps.
+(tick "Add python.exe to PATH" when installing; `install.bat` below can install it for you). Mac and Linux work with the manual steps.
 
-**Windows:** download or clone this repo, then
+**Windows, the easy way:** download the ZIP from the [latest release](https://github.com/simonro/edge-trader-for-schwab/releases/latest),
+unzip it, and double-click **`install.bat`**. It installs Python 3.13 with winget if your PC has no
+Python 3.11 to 3.13 (it asks first), runs `setup.bat`, puts an **Edge Trader for Schwab** shortcut on your
+desktop, opens `.env` in Notepad for your App Key and Secret, then offers to sign you in to Schwab and start
+the app. Run it again any time: finished steps are skipped.
+
+**Windows, step by step:** download or clone this repo, then
 
 1. `setup.bat`, once. It creates `.venv`, installs Schwabdev, FastAPI and the rest, and creates `.env`.
 2. Put your Schwab App Key and Secret in `.env` (see [Your Schwab app](#your-schwab-app)).

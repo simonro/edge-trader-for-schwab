@@ -38,6 +38,10 @@ if exist ".env" (
     echo       Created. Open .env and paste your Schwab App Key and Secret.
 )
 
+if defined EDGE_SETUP_NOPAUSE (
+    echo Setup finished.
+    exit /b 0
+)
 echo.
 echo Setup finished. Next:
 echo   1. Put your Schwab App Key and Secret in .env  (see README, "Your Schwab app")
@@ -51,5 +55,5 @@ exit /b 0
 :fail
 echo.
 echo Setup stopped. Fix the problem above and run setup.bat again; finished steps are skipped or repeated safely.
-pause
+if not defined EDGE_SETUP_NOPAUSE pause
 exit /b 1
