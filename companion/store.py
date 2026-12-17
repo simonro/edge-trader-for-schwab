@@ -191,6 +191,34 @@ class Store:
         with self._lock, self._con:
             self._con.execute("insert or replace into settings values (?,?)", (key, value))
 
+    def check_or_bind_account(self, account_hash: str, account_number: str = "") -> str | None:
+        """Bind this DB to one Schwab account; return an error string if it already belongs to another."""
+        mismatch = (
+            "account mismatch: data/companion.db belongs to a different Schwab account "
+            "(back up or delete data/companion.db to switch accounts)"
+        )
+        with self._lock, self._con:
+            row = self._con.execute("select value from settings where key='account_hash'").fetchone()
+            if row:
+                return None if row[0] == account_hash else mismatch
+            # Upgrade safety: inspect prior snapshots or history before binding an existing DB.
+            snap = self._con.execute("select payload from position_snapshots order by rowid desc limit 1").fetchone()
+            if snap:
+                try:
+                    acct = json.loads(snap[0]).get("securitiesAccount") or {}
+                    prev_num = str(acct.get("accountNumber") or "").replace("-", "").strip()
+                except ValueError:
+                    prev_num = ""
+                cur_num = (account_number or "").replace("-", "").strip()
+                if prev_num and (not cur_num or prev_num != cur_num):
+                    return mismatch
+            else:
+                for tbl in ("transactions", "orders", "tickets"):
+                    if self._con.execute(f"select 1 from {tbl} limit 1").fetchone():
+                        return mismatch
+            self._con.execute("insert or replace into settings values ('account_hash', ?)", (account_hash,))
+            return None
+
     def insert_ticket(self, t: dict) -> bool:
         """Persist intent BEFORE sending. False if this ticket id was already used."""
         ts = now_iso()

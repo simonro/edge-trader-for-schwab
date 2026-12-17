@@ -133,7 +133,7 @@ def demo_state(now: datetime | None = None) -> dict:
                     {"t": _iso(t - timedelta(minutes=48)), "text": "Fill bought 180 @ 187.42", "kind": "fill"},
                     {"t": _iso(t - timedelta(minutes=12)), "text": "move stop: DONE Stop moved to 187.42 on 180 of 180 shares, OCO kept", "kind": "action"}]}
     return {
-        "generated": _iso(now), "today": now.date().isoformat(), "futures_session": now.date().isoformat(),
+        "generated": _iso(now), "account": "...0000", "today": now.date().isoformat(), "futures_session": now.date().isoformat(),
         "auth_hours_left": 130.0, "freshness": fresh, "history_complete": True,
         "summary": {"realized": {"securities": sec, "futures": fut, "net": real, "complete": True},
                     "open_pnl": {"intraday": day_open, "mixed": 0.0, "carried": positions[-1]["open_pnl"], "positions": len(positions)},

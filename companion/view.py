@@ -80,6 +80,7 @@ def private_view(snap: dict) -> dict:
            "orders": [o for o in snap.get("orders") or [] if o.get("symbol") not in hidden],
            "brackets": [b for b in snap.get("brackets") or [] if b.get("symbol") not in hidden],
            "action_log": {s: v for s, v in (snap.get("action_log") or {}).items() if s not in hidden},
+           "account": None,
            "balances": {}}
     if snap.get("trading"):    # unclear closes: only the shown positions by name, the rest as a count
         tr = snap["trading"]
@@ -314,9 +315,11 @@ def build_state(*, account: dict | None, orders: list[dict], txns: list[dict], q
     open_by = {h: sum(p["open_pnl"] for p in positions if p["held"] == h)
                for h in ("INTRADAY", "MIXED", "CARRIED")}
     cb = acct.get("currentBalances") or {}
+    acct_num = str(acct.get("accountNumber") or "").strip()
 
     return {
         "generated": now.isoformat(),
+        "account": f"...{acct_num[-4:]}" if len(acct_num) >= 4 else None,
         "today": eq_today.isoformat(),
         "futures_session": fut_today.isoformat(),
         "auth_hours_left": auth_hours_left,
