@@ -72,6 +72,7 @@ class Poller:
         self.store = store or Store()
         self.client = None
         self.account_hash: str | None = None
+        self._fatal_account_error: bool = False
         self.account: dict | None = None
         self.orders_today: dict[int, dict] = {}
         self.orders_sweep: dict[int, dict] = {}
@@ -207,13 +208,27 @@ class Poller:
             return False
         self.client = client
         accts = self._call("account", lambda: client.linked_accounts())
-        if isinstance(accts, list) and len(accts) > 1:
-            log.warning("%d linked accounts: the companion uses the first one", len(accts))
-        if not accts or not isinstance(accts, list) or "hashValue" not in accts[0]:
+        if not accts or not isinstance(accts, list):
             self.client = None   # retry discovery next time; never poll without an account
             self.status = "could not list linked accounts"
             return False
-        self.account_hash = accts[0]["hashValue"]
+        if len(accts) > 1 and not schwab.configured_account():
+            log.warning("%d linked accounts: the companion uses the first one (set SCHWAB_ACCOUNT in .env to pick)", len(accts))
+        try:
+            chosen = schwab.select_account(accts)
+        except ValueError as e:
+            self.client = None
+            self._fatal_account_error = True
+            self.status = f"account: {e}"
+            return False
+        h = chosen["hashValue"]
+        err = self.store.check_or_bind_account(h, str(chosen.get("accountNumber") or ""))
+        if err:
+            self.client = None
+            self._fatal_account_error = True
+            self.status = err
+            return False
+        self.account_hash = h
         if self.trader is not None:
             self.trader.expected_hash = self.account_hash      # orders only to the account shown
         return True
@@ -628,9 +643,12 @@ class Poller:
         while not self._stop.is_set():
             try:
                 if self.client is None:
+                    if self._fatal_account_error:
+                        self._stop.wait(60)
+                        continue
                     if not self._connect():
                         self._publish_status()
-                        self._stop.wait(30)
+                        self._stop.wait(60 if self._fatal_account_error else 30)
                         continue
                     self.status = "loading 60 days of fills"
                     self._publish_status()
@@ -723,6 +741,8 @@ class Poller:
         with self._lock:
             st = dict(self.state)
             st["status"] = self.status
+            if self.status not in ("starting", "loading 60 days of fills"):
+                st.pop("booting", None)
             st["auth_hours_left"] = schwab.auth_hours_left()
             st["freshness"] = self.fresh
             st["last_rebuild"] = self.last_rebuild

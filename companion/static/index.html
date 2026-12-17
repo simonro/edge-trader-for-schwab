@@ -390,6 +390,7 @@
     <span class="health" id="health" title="Connection: browser to companion server to Schwab">CONNECTING</span>
     <div class="fresh" id="fresh"></div>
     <span class="pill" id="status">starting</span>
+    <span class="pill only-main" id="acct" style="display:none" title="Active Schwab account (set SCHWAB_ACCOUNT in .env)"></span>
     <span class="sp"></span>
     <span class="pill" id="mkt-state"></span>
     <span class="rail-alerts only-main" id="rail-alerts"></span>
@@ -1272,6 +1273,8 @@ function render(st) {
   $("status").textContent = st.demo ? "DEMO: invented data, no orders" : (st.status || "starting");
   $("status").className = "pill" + (st.status === "live" && !st.demo ? "" : " warn");
   $("status").style.display = st.status === "live" && !st.demo ? "none" : "";
+  $("acct").textContent = st.account ? `acct ${st.account}` : "";
+  $("acct").style.display = st.account ? "" : "none";
   $("fresh").innerHTML = freshness(st.freshness);
   $("fresh").classList.toggle("allok", !$("fresh").querySelector(".dot:not(.ok)"));   // five green dots say nothing: show them only when one is not fine
   const hl = st.auth_hours_left;
