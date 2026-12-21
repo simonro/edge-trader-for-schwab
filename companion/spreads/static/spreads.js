@@ -392,7 +392,7 @@
   // A companion spread is ONE row in Open trades and its legs are hidden from the list, so nothing acts
   // on a leg alone from there. Selecting the row shows the spread in the center panel: legs, P&L,
   // Live R against the max loss, and its own Close / Cancel / Resolve.
-  const TAGS = {PENDING: "waiting", PARTIAL: "partial", OPEN: "protected", CLOSING: "partial", SENDING: "unknown",
+  const TAGS = {OUTSIDE: "", PENDING: "waiting", PARTIAL: "partial", OPEN: "protected", CLOSING: "partial", SENDING: "unknown",
                 UNKNOWN: "unknown", NEEDS_ACTION: "unprotected", BROKEN: "unprotected", EXPIRED_CHECK: "unknown"};
   const CAN_CANCEL = new Set(["PENDING", "PARTIAL", "CLOSING"]);
   const CAN_RESOLVE = new Set(["BROKEN", "EXPIRED_CHECK", "NEEDS_ACTION", "UNKNOWN", "SENDING"]);
@@ -412,6 +412,17 @@
     return {root: a[1], date: `${+a[4]} ${MONTHS[+a[3] - 1]} ${a[2]}`, exp: `20${a[2]}-${a[3]}-${a[4]}`, nearK: +a[6] / 1000,
             strikes: m.map(x => fmtK(+x[6] / 1000)).join("/") + a[5]};
   }
+  // ---- verticals opened outside the app (thinkorswim): one row, nothing reserved until "Manage as spread" --
+  // The server recognizes them (one filled vertical order, held exactly as filled). Only the main page joins
+  // them; "Show the two legs" splits one again in this browser.
+  const SPLIT = new Set();
+  try { for (const k of JSON.parse(localStorage.getItem("sp-split") || "[]")) SPLIT.add(String(k)); } catch (e) {}
+  const saveSplit = () => { try { localStorage.setItem("sp-split", JSON.stringify([...SPLIT].slice(-50))); } catch (e) {} };
+  const outId = x => "out-" + x.order_id;
+  const outsideOf = st => VIEW ? [] : (st.outside_spreads || []).map(x => ({...x, spread_id: outId(x), state: "OUTSIDE", outside: true}));
+  const splitOf = x => SPLIT.has(String(x.order_id));
+  let WANT = null;                         // a spread just taken over: selected as soon as the state lists it
+
   const kindTxt = sp => sp.kind.replace("_", " ").toLowerCase();             // "put credit"
   const legPos = (sp, st) => sp.legs.map(l => (st.positions || []).find(p => p.symbol === l.symbol) || null);
   const held = (sp, st) => { const [n] = legPos(sp, st); return n ? Math.abs(n.qty) : 0; };   // spreads held now
@@ -468,7 +479,45 @@
       <div class="r2"><span>${esc(pt.date)} ${esc(pt.strikes)} · ${t.entry != null ? Number(t.entry).toFixed(2) : "?"} / ${v == null ? "-" : v.toFixed(2)}</span>
         <span class="held">${r == null ? "" : `<span class="num ${cls(r)}">${fmtR(r)}</span>`}</span></div>
       <div class="r3"><span class="num">Max loss ${t.max_loss != null ? money(t.max_loss, false) : "?"}${dte(sp) != null ? ` · ${dte(sp)}d` : ""}</span>
-        <span class="tag ${TAGS[sp.state] || ""}">${esc(sp.state.replace("_", " "))}</span></div></div>`;
+        <span class="tag ${TAGS[sp.state] || ""}"${sp.outside ? ` title="Opened outside Edge Trader. Select it to manage it as a spread."` : ""}>${sp.outside ? "NOT MANAGED" : esc(sp.state.replace("_", " "))}</span></div></div>`;
+  }
+  // A split one keeps a way back, under the list.
+  const joinRow = sp => { const pt = parts(sp);
+    return `<div class="li sp-join"><button type="button" class="btn sm" data-spjoin="${esc(sp.order_id)}">Show ${esc(pt.root)} ${esc(pt.strikes)} as one spread</button></div>`; };
+
+  // The center panel of an outside vertical: what it is worth, its legs, and the way in. No order button.
+  function outsideBench(sp, st) {
+    const pt = parts(sp), pnl = pnlOf(sp, st), t = terms(sp, st), r = liveR(t, pnl), v = valueOf(sp, st), d = dte(sp);
+    const ps = legPos(sp, st), msg = MSGS[sp.spread_id], syms = new Set(sp.legs.map(l => l.symbol));
+    const work = (st.orders || []).filter(o => syms.has(o.symbol));
+    const legs = sp.legs.map((l, i) => { const p = ps[i];
+      return `<tr><td>${l.side === "LONG" ? "+" : "-"}${p ? Math.abs(p.qty) : 0}</td><td>${esc(optName(l.symbol))}</td>
+        <td>${p ? px(p.avg_price) : "-"}</td><td>${p ? px(legMark(p)) : "-"}</td><td class="${p ? cls(legPnl(p)) : ""}">${p && legPnl(p) != null ? money(legPnl(p)) : "-"}</td></tr>`; }).join("");
+    return `<div class="lock">${esc(pt.root)} ${esc(pt.date)} ${esc(pt.strikes)} · ${esc(kindTxt(sp))}<small>opened outside Edge Trader</small></div>
+    <div class="work sp-work" data-spid="${esc(sp.spread_id)}">
+      <div class="ident">
+        <div><span class="sym">${esc(pt.root)} ${esc(pt.date)} ${esc(pt.strikes)}</span><span class="tags">
+          <span class="tag ${sp.kind.endsWith("CREDIT") ? "short" : "long"}">${esc(kindTxt(sp).toUpperCase())} ${sp.qty}</span><span class="tag">NOT MANAGED</span></span>
+          <div class="sub">opened outside Edge Trader · filled ${esc(new Date(sp.created).toLocaleDateString("en-US", {month: "short", day: "numeric", timeZone: "America/New_York"}))} ${tET(sp.created)}${d != null ? ` · expires ${esc(sp.expiration)} (${d}d)` : ""}</div></div>
+        <div class="exitbox"><div class="pl ${cls(pnl)}" title="Open P&amp;L at the legs' marks (mid), before fees">${pnl == null ? "-" : money(pnl)}</div></div>
+      </div>
+      <div class="metrics">
+        <div><div class="lbl">Entry (${t.basis}) / now</div><div class="v">${t.entry != null ? Number(t.entry).toFixed(2) : "?"} / ${v == null ? "-" : v.toFixed(2)}</div></div>
+        <div><div class="lbl">Live R</div><div class="v xl ${r == null ? "mut" : cls(r)}">${r == null ? "-" : fmtR(r)}</div></div>
+        <div><div class="lbl">Max loss (1R)</div><div class="v neg">${t.max_loss != null ? money(-t.max_loss) : "?"}</div></div>
+        <div><div class="lbl">Max gain · breakeven</div><div class="v">${t.max_gain != null ? money(t.max_gain, false) : "?"} · ${t.breakeven != null ? Number(t.breakeven).toFixed(2) : "?"}</div></div>
+      </div>
+      ${bar(t, pnl)}
+      ${whyBox(sp, st)}
+      <table class="sp-legs"><thead><tr><th>Qty</th><th>Leg</th><th>Avg</th><th>Mark</th><th>P&amp;L</th></tr></thead><tbody>${legs}</tbody></table>
+      ${work.length ? `<div class="warnline" style="margin:8px 0">${new Set(work.map(o => o.order_id)).size} working order(s) at Schwab touch these contracts: cancel them before managing the spread here.</div>` : ""}
+      ${sp.ready ? "" : `<div class="warnline" style="margin:8px 0">Waiting for Schwab to list all the fills.</div>`}
+      <div class="acts"><div class="arow"><div class="al">Manage<small>sends no order</small></div><div class="ctl">
+        <button type="button" class="btn spx" data-spout="adopt"${HEALTH === "live" && sp.ready && !work.length && !BUSY.has(sp.spread_id) ? "" : " disabled"}>${BUSY.has(sp.spread_id) ? "Checking..." : "Manage as spread"}</button>
+        <button type="button" class="btn" data-spout="split">Show the two legs</button></div>
+        <div class="why" style="margin-top:6px">Manage as spread gives it Close (both legs, one order), a GTC target, the app stop and one journal entry. The two contracts are then locked: no action on one leg alone. If you close it in thinkorswim after that, it shows BROKEN here until you press Resolve.</div></div></div>
+      <div class="result ${msg ? msg.cls : ""}">${msg ? `<b>Last result:</b> ${esc(msg.text)}` : ""}</div>
+    </div>`;
   }
 
   function bar(t, pnl) {           // -1R (max loss) on the left, max gain on the right, the spread now
@@ -657,14 +706,14 @@
     }).join("");
     const resolve = CAN_RESOLVE.has(sp.state)
       ? `<button type="button" class="btn spx" data-spw="resolve">Resolve: I checked thinkorswim</button>` : "";
-    return `<div class="lock">${esc(pt.root)} ${esc(pt.date)} ${esc(pt.strikes)} · ${esc(kindTxt(sp))}<small>companion spread</small></div>
+    return `<div class="lock">${esc(pt.root)} ${esc(pt.date)} ${esc(pt.strikes)} · ${esc(kindTxt(sp))}<small>${sp.adopted ? "opened outside, managed here" : "companion spread"}</small></div>
     <div class="work sp-work" data-spid="${esc(sp.spread_id)}">
       ${stopBanner(sp)}${stopModeBanner(sp)}
       <div class="ident">
         <div><span class="sym">${esc(pt.root)} ${esc(pt.date)} ${esc(pt.strikes)}</span><span class="tags">
           <span class="tag ${sp.kind.endsWith("CREDIT") ? "short" : "long"}">${esc(kindTxt(sp).toUpperCase())} ${qtyTxt(sp, st)}</span>
           <span class="tag ${TAGS[sp.state] || ""}">${esc(sp.state.replace("_", " "))}</span></span>
-          <div class="sub">companion spread · sent ${tET(sp.created)}${d != null ? ` · expires ${esc(sp.expiration)} (${d}d)` : ""} · no stop at Schwab: the most it can lose is the max loss</div></div>
+          <div class="sub">${sp.adopted ? "opened outside Edge Trader · filled" : "companion spread · sent"} ${tET(sp.created)}${d != null ? ` · expires ${esc(sp.expiration)} (${d}d)` : ""} · no stop at Schwab: the most it can lose is the max loss</div></div>
         <div class="exitbox"><div class="pl ${cls(pnl)}" title="Open P&amp;L at the legs' marks (mid), before fees">${pnl == null ? "-" : money(pnl)}</div>
           ${bk ? `<div class="why" title="If the Close fills at its limit, after round-trip fees">if closed ${W.entry === "limit" ? "at your limit" : "at " + W.entry} ${bp.limit}: <b class="${cls(bk.net)}">${money(bk.net)}</b> net</div>` : ""}
           <div class="btns">${resolve}</div></div>
@@ -678,7 +727,8 @@
       ${bar(t, pnl)}
       ${whyBox(sp, st)}
       <table class="sp-legs"><thead><tr><th>Qty</th><th>Leg</th><th>Avg</th><th>Mark</th><th>P&amp;L</th></tr></thead><tbody>${legs}</tbody></table>
-      <div class="acts">${stopRow(sp)}${targetRow(sp)}${closeRow(sp)}</div>
+      <div class="acts">${stopRow(sp)}${targetRow(sp)}${closeRow(sp)}${sp.adopted && sp.state === "OPEN" ? `<div class="arow"><div class="al">Manage<small>sends no order</small></div><div class="ctl">
+        <button type="button" class="btn spx" data-spw="release"${BUSY.has(sp.spread_id) ? " disabled" : ""}>Stop managing</button></div></div>` : ""}</div>
       <div class="result ${msg ? msg.cls : ""}">${msg ? `<b>Last result:</b> ${esc(msg.text)}` : esc(sp.detail || "")}</div>
     </div>`;
   }
@@ -727,6 +777,9 @@
 
   // Clicks: a spread row selects the spread; any other row hands the center back to the page.
   $("daylist").addEventListener("click", e => {
+    const j = e.target.closest("[data-spjoin]");
+    if (j) { e.stopPropagation(); SPLIT.delete(j.dataset.spjoin); saveSplit(); selectSpread("out-" + j.dataset.spjoin); return; }
+    if (e.target.closest("[data-spsel], [data-sel]")) WANT = null;
     const row = e.target.closest("[data-spsel]");
     if (row) { e.stopPropagation(); selectSpread(row.dataset.spsel); return; }
     if (e.target.closest("[data-sel]")) SPSEL = null;
@@ -768,6 +821,8 @@
     const tp = e.target.closest("[data-sptpct]");
     if (tp && SPSEL) { W.tpct = tp.dataset.sptpct; W.tprice = ""; W.tplan = null; render(lastState); targetPlan(); return; }
     if (e.target.closest("[data-spwhy]")) { WHY_OPEN = !WHY_OPEN; try { localStorage.setItem("sp-why", WHY_OPEN ? "1" : "0"); } catch (err) {} render(lastState); return; }
+    const ob = e.target.closest("button[data-spout]");
+    if (ob) { if (!ob.disabled) outsideAct(ob.dataset.spout); return; }
     const b = e.target.closest("button[data-spw]"); if (!b || b.disabled || !SPSEL) return;
     const sid = SPSEL, act = b.dataset.spw, sp = (lastState?.spreads || []).find(x => x.spread_id === sid);
     if (!sp || BUSY.has(sid)) return;
@@ -777,6 +832,12 @@
       try { const r = await post("/api/spread/resolve", {spread_id: sid}); say(r.ok ? "ok" : "bad", r.ok ? "Resolved: the legs are ordinary positions again." : r.error); }
       catch (err) { say("warn", "companion not reachable"); }
       tick(); return;
+    }
+    if (act === "release") {
+      if (!confirm("Stop managing this spread here?\n\nNo order is sent. Its two contracts become ordinary positions again: Close and stops can act on one leg alone.")) return;
+      try { const r = await post("/api/spread/release", {spread_id: sid}); if (r.ok) { WANT = "out-" + sp.entry_order_id; MSGS[WANT] = {cls: "ok", text: "No longer managed here."}; } else say("bad", r.error); }
+      catch (err) { say("warn", "companion not reachable"); }
+      render(lastState); tick(); return;
     }
     if (act === "stopset" || act === "stopclear" || act === "stopdismiss") {      // local: nothing goes to Schwab
       const shown = b.dataset.limit, p = W.splan;
@@ -835,6 +896,22 @@
     if (W.sid === sid) { W.plan = null; W.tplan = null; closePlan(); }
     tick();
   });
+
+  async function outsideAct(act) {
+    const id = SPSEL, sp = outsideOf(lastState || {}).find(x => x.spread_id === id);
+    if (!sp || BUSY.has(id)) return;
+    if (act === "split") { SPLIT.add(String(sp.order_id)); saveSplit(); SPSEL = null; select(sp.legs[0].symbol); render(lastState); return; }
+    const pt = parts(sp);
+    if (!confirm(`Manage ${pt.root} ${pt.date} ${pt.strikes} as a spread?\n\nNo order is sent. Close, target and stop then act on both legs together, and nothing here can act on one leg alone until you press Stop managing.`)) return;
+    BUSY.add(id); render(lastState);
+    try {
+      const r = await post("/api/spread/adopt", {order_id: sp.order_id});
+      if (r.ok) WANT = r.spread_id;
+      MSGS[r.ok ? r.spread_id : id] = r.ok ? {cls: "ok", text: "Managed as a spread. Nothing was sent to Schwab."} : {cls: "bad", text: r.error || "Not taken over."};
+    } catch (err) { MSGS[id] = {cls: "warn", text: "companion not reachable"}; }
+    BUSY.delete(id);
+    render(lastState); tick();
+  }
 
   // ---- Closed today: one row per spread closed by its own close order ------------------------------
   // Its two leg round trips (opened at or after the ticket, closed today) merge into one row: net entry
@@ -911,7 +988,7 @@
   function addSpreadTickets(st, closedRows) {
     const today = etDate(new Date());
     const all = [...(st.spreads || []), ...(st.spreads_closed || [])]
-      .filter((x, i, a) => x.created && etDate(new Date(x.created)) === today && a.findIndex(y => y.spread_id === x.spread_id) === i)
+      .filter((x, i, a) => !x.adopted && x.created && etDate(new Date(x.created)) === today && a.findIndex(y => y.spread_id === x.spread_id) === i)
       .sort((a, b) => new Date(b.created) - new Date(a.created));
     if (!all.length) return;
     const $v = v => v == null ? `<span class="amb">unknown</span>` : `<b class="num ${cls(v)}">${money(v)}</b>`;
@@ -929,11 +1006,27 @@
     $("tickets-n").textContent = n + all.length;
   }
 
+  let HID = new Set(), SEEN = new Set();        // the last render's hidden legs and positions
   const pageRender = render;
   render = function (st) {
-    const spreads = st.spreads || [];
+    const own = st.spreads || [], mine = new Set(own.flatMap(x => x.legs.map(l => l.symbol)));
+    const outs = outsideOf(st).filter(x => !x.legs.some(l => mine.has(l.symbol)));
+    const spreads = [...own, ...outs.filter(x => !splitOf(x))], split = outs.filter(splitOf);
+    if (WANT && spreads.some(x => x.spread_id === WANT)) {        // just taken over or released: its panel opens
+      const sid = WANT; WANT = null; setTimeout(() => selectSpread(sid), 0);
+    }
     if (SPSEL && !spreads.some(x => x.spread_id === SPSEL)) SPSEL = null;        // closed or resolved
     const legs = new Set(spreads.flatMap(x => x.legs.map(l => l.symbol)));
+    if (!VIEW) {
+      // A selected leg (here, in another window, or before its order was recognized) opens its spread, never
+      // some other position. Hiding legs must not make an older position look like the newest trade either.
+      followShared(st);
+      const hit = SEL && spreads.find(x => x.outside && x.legs.some(l => l.symbol === SEL));
+      if (hit) { SPSEL = hit.spread_id; SEL = null; SEL_CLEARED = true; LAST_SEL = null; }
+      const key = p => p.symbol + p.opened, n = newestPosition((st.positions || []).filter(p => !legs.has(p.symbol)));
+      if (n && (hit || ([...legs].some(s => !HID.has(s)) && SEEN.has(key(n))))) NEWEST_SEEN = key(n);
+      HID = legs; SEEN = new Set((st.positions || []).map(key));
+    }
     if (SPSEL && SEL && SEL !== LAST_SEL) SPSEL = null;   // a click, a key or Carried picked a position
     const closedRows = mergeClosed(st);
     pageRender({...st, positions: (st.positions || []).filter(p => !legs.has(p.symbol)), closed: closedRows});
@@ -949,9 +1042,11 @@
         if (held) $("k-open-s").innerHTML = $("k-open-s").innerHTML.replace(/^(\d+) positions?/, (m, n) => {
           const k = +n + held; return `${k} position${k === 1 ? "" : "s"}`; });
       }
+      if (split.length) $("daylist").insertAdjacentHTML("beforeend", split.map(joinRow).join(""));
       const sp = spreads.find(x => x.spread_id === SPSEL);
       const typing = document.activeElement?.closest?.("#workspace input:not([type=checkbox])");
-      if (sp && !typing && !window.HOLD_WORKSPACE) {         // held while a Cockpit ladder line is dragged
+      if (sp && sp.outside) { if (!window.HOLD_WORKSPACE) $("workspace").innerHTML = outsideBench(sp, st); }
+      else if (sp && !typing && !window.HOLD_WORKSPACE) {         // held while a Cockpit ladder line is dragged
         const h = workbench(sp, st);
         $("workspace").innerHTML = window.COCKPIT_SPREAD ? window.COCKPIT_SPREAD(sp, st, h, BENCH) : h;
       }

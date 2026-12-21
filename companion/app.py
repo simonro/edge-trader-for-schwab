@@ -54,6 +54,7 @@ class DemoPoller:
     def start(self): pass
     def stop(self): pass
     def _merged_orders(self): return []
+    def order_snapshot(self): return []
     def note_external_request(self, retry_after=None): pass
     def cooldown_left(self): return 0.0
 
@@ -97,7 +98,7 @@ async def only_local_host(request: Request, call_next):
         return JSONResponse({"error": "unexpected host"}, status_code=403)
     if DEMO and request.method == "POST" and (request.url.path.startswith("/api/position/")
                                               or request.url.path in ("/api/ticket/submit", "/api/ticket/cancel",
-                                                                      "/api/ticket/cancel_entries", "/api/ticket/arm",
+                                                                      "/api/ticket/cancel_entries", "/api/ticket/arm", "/api/ticket/protect",
                                                                       "/api/ticket/preview")):
         return JSONResponse({"ok": False, "error": "Demo mode: no orders and no Schwab calls."})
     return await call_next(request)
@@ -404,7 +405,7 @@ async def ticket_submit(request: Request):
         if err:
             return {"ok": False, "error": err}
     try:
-        r = await run_in_threadpool(trader.submit, body, poller._merged_orders(), set(poller.terminal))
+        r = await run_in_threadpool(trader.submit, body, poller.order_snapshot(), set(poller.terminal))
     except BaseException:
         if from_pad and not known:
             app.state.pad_done(body, True)        # unclear: keep the button + symbol held
@@ -433,8 +434,20 @@ async def position_cancel_orders(request: Request):
     """Cancel every working order for one symbol (entries, stops, targets); the position stays."""
     _guard(request)
     sym = str((await request.json()).get("symbol") or "")
-    return await run_in_threadpool(trader.cancel_symbol_orders, sym, poller._merged_orders(),
+    return await run_in_threadpool(trader.cancel_symbol_orders, sym, poller.order_snapshot(),
                                    set(poller.terminal))
+
+
+@app.post("/api/ticket/protect")
+async def ticket_protect(request: Request):
+    """Protect fill: cancel the unfilled rest of a partly filled bracket entry, then one exit OCO on the
+    filled shares (Schwab keeps a bracket's exits waiting until the entry fills completely). No arming:
+    it only cancels an entry and sets exits."""
+    _guard(request)
+    body = await request.json()
+    # What the confirm showed (filled, stop, target): the server refuses if the entry changed since.
+    return await run_in_threadpool(trader.protect_fill, int(body.get("order_id")), poller.order_snapshot(),
+                                   set(poller.terminal), body.get("expect") or "missing")
 
 
 @app.post("/api/position/close")
@@ -443,7 +456,7 @@ async def position_close(request: Request):
     _guard(request)
     body = await request.json()
     sym = str(body.get("symbol") or "")
-    return await run_in_threadpool(trader.close_position, sym, poller._merged_orders(),
+    return await run_in_threadpool(trader.close_position, sym, poller.order_snapshot(),
                                    set(poller.terminal), body.get("confirm_leg") is True)
 
 
@@ -506,7 +519,18 @@ async def position_move_stop(request: Request):
     except (TypeError, ValueError):
         return {"ok": False, "symbol": sym, "error": "Enter a stop price."}
     # expect goes on to the trader, which checks it again on its own fresh read of the position and orders.
-    return await run_in_threadpool(trader.move_stop, sym, price, poller._merged_orders(), set(poller.terminal), expect)
+    return await run_in_threadpool(trader.move_stop, sym, price, poller.order_snapshot(), set(poller.terminal), expect,
+                                   body.get("exit_tif"))
+
+
+@app.post("/api/position/exit_tif")
+async def position_exit_tif(request: Request):
+    """Re-send the position's stop and target at the same prices as one Day or GTC exit (stocks).
+    "expect" is what the page showed ({"qty", "stop", "targets"}): a difference sends nothing."""
+    _guard(request)
+    body = await request.json()
+    return await run_in_threadpool(trader.set_exit_tif, str(body.get("symbol") or ""), body.get("tif"),
+                                   poller.order_snapshot(), set(poller.terminal), body.get("expect") or "missing")
 
 
 @app.post("/api/position/partial")
@@ -519,9 +543,9 @@ async def position_partial(request: Request):
     pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
     prior = ((pos or {}).get("trail") or {}).get("level")
     return await run_in_threadpool(trader.take_partial, sym, body.get("pct"), body.get("shares"),
-                                   poller._merged_orders(), set(poller.terminal), body.get("mode") or "mid", prior,
+                                   poller.order_snapshot(), set(poller.terminal), body.get("mode") or "mid", prior,
                                    body.get("confirm_leg") is True, _trail_choice(body), (pos or {}).get("trail"),
-                                   body.get("offset"), body.get("only_part") is True)
+                                   body.get("offset"), body.get("only_part") is True, body.get("rest") is True)
 
 
 @app.post("/api/position/add")
@@ -533,7 +557,7 @@ async def position_add(request: Request):
     sym = str(body.get("symbol") or "").upper().strip()
     pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
     return await run_in_threadpool(trader.add_shares, sym, body.get("shares"), body.get("mode") or "mid",
-                                   body.get("stop_mode") or "price", poller._merged_orders(), set(poller.terminal),
+                                   body.get("stop_mode") or "price", poller.order_snapshot(), set(poller.terminal),
                                    (pos or {}).get("opened"), body.get("offset"))
 
 
@@ -554,9 +578,10 @@ async def position_set_target(request: Request):
         if why or r:
             return {"ok": False, "symbol": sym, "error": why or "Nothing sent: the chart's request could not be read."}
     return await run_in_threadpool(trader.set_target, sym, body.get("price"), float(r) if r else None,
-                                   poller._merged_orders(), set(poller.terminal), pos and pos.get("r"),
+                                   poller.order_snapshot(), set(poller.terminal), pos and pos.get("r"),
                                    ((pos or {}).get("trail") or {}).get("level"), _trail_choice(body),
-                                   (pos or {}).get("trail"), body.get("expect") if "expect" in body else None)
+                                   (pos or {}).get("trail"), body.get("expect") if "expect" in body else None,
+                                   body.get("exit_tif"))
 
 
 def _trail_choice(body: dict) -> dict | None:
@@ -577,8 +602,9 @@ async def position_trail(request: Request):
     sym = str(body.get("symbol") or "").upper().strip()
     pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
     return await run_in_threadpool(trader.set_trail, sym, body.get("unit") or "R", body.get("value"),
-                                   body.get("basis") or "MARK", poller._merged_orders(), set(poller.terminal),
-                                   pos and pos.get("r"), ((pos or {}).get("trail") or {}).get("level"))
+                                   body.get("basis") or "MARK", poller.order_snapshot(), set(poller.terminal),
+                                   pos and pos.get("r"), ((pos or {}).get("trail") or {}).get("level"),
+                                   body.get("exit_tif"))
 
 
 # Optional features (companion/journal, companion/spreads; a build may leave a feature out) add their own

@@ -150,6 +150,23 @@ def register(app, trader, poller, guard, demo: bool = False) -> list[str]:
             return {"ok": False, "error": "unknown stop action"}
         return {"ok": True, "spread_id": sid}
 
+    @app.post("/api/spread/adopt")
+    async def spread_adopt(request: Request):
+        """Manage a vertical opened in thinkorswim as a companion spread (sends nothing to Schwab)."""
+        guard(request)
+        if demo:
+            return DEMO_REFUSAL
+        offered = {s["order_id"] for s in poller.snapshot().get("outside_spreads") or [] if s.get("ready")}
+        return await run_in_threadpool(desk.adopt, (await request.json()).get("order_id"), offered)
+
+    @app.post("/api/spread/release")
+    async def spread_release(request: Request):
+        """Stop managing a spread that was taken over (sends nothing to Schwab)."""
+        guard(request)
+        if demo:
+            return DEMO_REFUSAL
+        return await run_in_threadpool(desk.release, str((await request.json()).get("spread_id") or ""))
+
     @app.post("/api/spread/resolve")
     async def spread_resolve(request: Request):
         """Release a companion spread after checking it in thinkorswim (sends nothing)."""

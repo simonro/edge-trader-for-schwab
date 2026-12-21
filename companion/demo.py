@@ -26,7 +26,7 @@ def _pos(sym, side, qty, avg, last, stop, target, opened, held="INTRADAY", r=Non
         "multiplier": mult, "market_value": round(last * qty * d * mult, 2), "open_pnl": open_pnl,
         "open_pnl_pct": round(open_pnl / (avg * qty * mult) * 100, 2), "day_pnl": open_pnl if held == "INTRADAY" else -120.0,
         "held": held, "stop_price": stop, "target_price": target, "stop_qty": float(stop_qty if stop_qty is not None else (qty if stop else 0)),
-        "protection": protection, "pnl_at_stop": at_stop, "trail": None,
+        "protection": protection, "pnl_at_stop": at_stop, "trail": None, "exit_tif": ("GTC" if held == "CARRIED" else "DAY") if stop or target else None,
         "targets_all": ([{"price": target, "qty": float(qty)}] if target else []),
         "ledger": "MATCH", "opened": _iso(opened) if opened else None, "r": r,
     }
@@ -89,6 +89,7 @@ def demo_state(now: datetime | None = None) -> dict:
          "opened": _iso(t0 + timedelta(minutes=m)), "closed": _iso(t0 + timedelta(minutes=m + h)),
          "max_qty": float(q), "exit_qty": float(q), "avg_entry": a, "avg_exit": b,
          "gross": g, "fees": -0.6, "net": round(g - 0.6, 2), "unresolved_qty": 0.0, "multiplier": 1.0,
+         "pct": round((g - 0.6) / (a * q) * 100, 4),
          "hold_seconds": h * 60,
          "executions": [{"time": _iso(t0 + timedelta(minutes=m)), "qty": q if side == "LONG" else -q, "price": a,
                          "fees": -0.3, "effect": "OPENING", "order_id": None},
@@ -117,7 +118,9 @@ def demo_state(now: datetime | None = None) -> dict:
          "entry_status": "FILLED", "status": "ACCEPTED", "stop": "249.40", "target": "254.85", "protection": "CLOSED",
          "ticket_id": "demo-4", "order_id": 8990, "detail": None},
     ]
-    positions[1].update(realized_qty=30.0, realized=44.4)          # AMD: a partial is out
+    a = positions[1]
+    a.update(realized_qty=30.0, realized=44.4, realized_pct=round(44.4 / (a["avg_price"] * 30) * 100, 4),
+             round_cost=a["avg_price"] * (a["qty"] + 30))           # AMD: a partial is out
     # Invented Schwab fill ids ("<activityId>:<item>"), so the journal panels can be tried.
     # PLTR has none yet: it shows "waiting for Schwab's fill".
     for p, ids in zip(positions, (["91001:0"], ["91011:0", "91012:0"], ["91051:0"], [], ["81041:0"])):

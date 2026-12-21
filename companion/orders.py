@@ -173,3 +173,102 @@ def stop_coverage(pend: list[PendingOrder], symbol: str, side: str, qty: float):
             alloc.append((best.stop, take))
             left -= take
     return qty - max(left, 0.0), alloc
+
+
+OPENING = {"BUY": "LONG", "SELL_SHORT": "SHORT", "BUY_TO_OPEN": "LONG", "SELL_TO_OPEN": "SHORT"}
+
+
+def _leaves(o: dict) -> list[dict]:
+    """The order nodes with legs under `o` (its exits), at any depth."""
+    out = []
+    for ch in o.get("childOrderStrategies") or []:
+        if ch.get("orderLegCollection"):
+            out.append(ch)
+        out.extend(_leaves(ch))
+    return out
+
+
+def stuck_entries(orders: list[dict], known_terminal: set[int] | None = None) -> list[dict]:
+    """Bracket entries that are partly filled while their exits still wait at Schwab.
+
+    Schwab keeps a TRIGGER's children in AWAITING_PARENT_ORDER until the entry is FULLY filled,
+    so the filled part of a partly filled bracket has no working stop or target (SNDK 2026-12-01).
+    Each row says what Protect fill would do, or `why` it cannot (then `protectable` is False).
+    """
+    done = terminal_ids(orders) | (known_terminal or set())
+    out: list[dict] = []
+    seen: set = set()
+    for o in orders:
+        oid = o.get("orderId")
+        if oid in seen or oid in done or o.get("orderStrategyType") != "TRIGGER" or o.get("status") not in LIVE:
+            continue
+        legs = o.get("orderLegCollection") or []
+        if len(legs) != 1:
+            continue
+        leg = legs[0]
+        ins = leg.get("instrument") or {}
+        side = OPENING.get(leg.get("instruction"))
+        asset = ins.get("assetType")
+        if side is None or asset not in ("EQUITY", "OPTION") or leg.get("positionEffect") == "CLOSING":
+            continue
+        filled = _num(o.get("filledQuantity")) or 0.0
+        total = _num(o.get("quantity")) or _num(leg.get("quantity")) or 0.0
+        remaining = _num(o.get("remainingQuantity"))
+        remaining = total - filled if remaining is None else remaining
+        if filled <= 1e-9 or remaining <= 1e-9:
+            continue
+        kids = _leaves(o)
+        if not kids:
+            continue                     # a plain entry without exits: nothing waits
+        if any(k.get("status") in LIVE for k in kids):
+            continue                     # its exits are live: not stuck
+        if any(k.get("orderId") in done or k.get("status") in TERMINAL for k in kids):
+            continue                     # an exit already finished: not the shape this handles
+        seen.add(oid)
+        sym = ins.get("symbol", "?")
+        why = None
+        stops, trails, targets, other = [], [], [], []
+        for k in kids:
+            kl = k.get("orderLegCollection") or []
+            ks = {(x.get("instrument") or {}).get("symbol") for x in kl}
+            exits = SELLS if side == "LONG" else BUYS
+            if len(kl) != 1 or ks != {sym} or kl[0].get("instruction") not in exits \
+                    or kl[0].get("instruction") in ("SELL_SHORT", "SELL_TO_OPEN", "BUY_TO_OPEN"):
+                other.append(k)
+                continue
+            t = k.get("orderType")
+            if t == "STOP" and k.get("stopPrice") is not None:
+                stops.append(float(k["stopPrice"]))
+            elif t == "TRAILING_STOP" and k.get("stopPriceOffset") is not None:
+                trails.append({"offset": float(k["stopPriceOffset"]),
+                               "link": k.get("stopPriceLinkType") or "VALUE",
+                               "basis": k.get("stopPriceLinkBasis") or "MARK"})
+            elif t == "LIMIT" and k.get("price") is not None:
+                targets.append(float(k["price"]))
+            else:
+                other.append(k)
+        if other:
+            why = "its exits include an order type the app cannot rebuild"
+        elif stops and trails:
+            why = "it mixes a fixed and a trailing stop"
+        elif len({(t["offset"], t["link"], t["basis"]) for t in trails}) > 1:
+            why = "it has different trailing stops"
+        long_ = side == "LONG"
+        stop = (max(stops) if long_ else min(stops)) if stops else None        # the most protective
+        target = (max(targets) if long_ else min(targets)) if targets else None  # the farthest
+        dropped = sorted({t for t in targets if t != target}, reverse=not long_)
+        out.append({
+            "order_id": oid, "symbol": sym, "asset": asset, "side": side,
+            "qty": total, "filled": filled, "remaining": remaining,
+            "stop": stop, "trail": trails[0] if trails else None,
+            "target": target, "dropped": dropped,
+            "duration": kids[0].get("duration") or "DAY",
+            "entered": o.get("enteredTime", ""),
+            # When the first shares filled (None if Schwab lists no execution time): the page waits a
+            # few seconds before alerting, so an order filling in pieces is not called stuck.
+            "first_fill": min((e.get("time") for a in o.get("orderActivityCollection") or []
+                               if a.get("executionType") == "FILL"
+                               for e in a.get("executionLegs") or [] if e.get("time")), default=None),
+            "protectable": why is None, "why": why,
+        })
+    return out

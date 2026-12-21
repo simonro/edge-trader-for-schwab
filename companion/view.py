@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from .orders import PendingOrder, pending_orders, stop_coverage
+from .orders import PendingOrder, pending_orders, stop_coverage, stuck_entries
 from .pnl import (Book, Fill, build_book, fills_from_transactions, opening_inventory,
                   session_day)
 
@@ -32,6 +32,15 @@ def _f(x) -> float:
         return float(x or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def pct_of(pnl, price, qty, mult) -> float | None:
+    """P&L as a percent of the money in the trade (price x size x multiplier); None when either is unknown."""
+    try:
+        basis = abs(float(price) * float(qty) * float(mult or 1))
+    except (TypeError, ValueError):
+        return None
+    return round(float(pnl) / basis * 100, 4) if pnl is not None and basis > 1e-9 else None
 
 
 def _mark(sym: str, quotes: dict) -> dict | None:
@@ -79,7 +88,9 @@ def private_view(snap: dict) -> dict:
            "positions": [p for p in positions if p["symbol"] not in hidden],
            "orders": [o for o in snap.get("orders") or [] if o.get("symbol") not in hidden],
            "brackets": [b for b in snap.get("brackets") or [] if b.get("symbol") not in hidden],
+           "stuck_entries": [x for x in snap.get("stuck_entries") or [] if x.get("symbol") not in hidden],
            "action_log": {s: v for s, v in (snap.get("action_log") or {}).items() if s not in hidden},
+           "account": None,
            "balances": {}}
     if snap.get("trading"):    # unclear closes: only the shown positions by name, the rest as a count
         tr = snap["trading"]
@@ -90,12 +101,22 @@ def private_view(snap: dict) -> dict:
     if "spreads" in snap:      # a carried spread is hidden with its legs (strikes, size, stop would show)
         out["spreads"] = [s for s in snap.get("spreads") or []
                           if not any((l.get("symbol") or "") in hidden for l in s.get("legs") or [])]
+    if "outside_spreads" in snap:
+        out["outside_spreads"] = [s for s in snap.get("outside_spreads") or []
+                                  if not any((l.get("symbol") or "") in hidden for l in s.get("legs") or [])]
     summary = snap.get("summary")
     if summary and summary.get("open_pnl"):
         o = summary["open_pnl"]
         out["summary"] = {**summary, "open_pnl": {**o, "mixed": 0.0, "carried": None,
                                                    "positions": len(out["positions"])}}
     return out
+
+
+def _exits_tif(pend: list[PendingOrder], symbol: str, side: str) -> str | None:
+    """How long the position's working stop and target last: DAY, GTC, MIXED, or None without any."""
+    kinds = {"GTC" if str(p.duration).upper() in ("GOOD_TILL_CANCEL", "GTC") else "DAY" for p in pend
+             if p.symbol == symbol and p.live and p.exits(side) and p.role in ("STOP", "TARGET")}
+    return (kinds.pop() if len(kinds) == 1 else "MIXED") if kinds else None
 
 
 def _held(p: dict, side: str, qty: float) -> str:
@@ -158,12 +179,13 @@ def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: 
             "underlying": ins.get("underlyingSymbol") or sym, "side": side, "qty": size,
             "avg_price": avg, "last": last, "quote": m, "multiplier": mult,
             "market_value": _f(p.get("marketValue")), "open_pnl": open_pnl,
-            "open_pnl_pct": (open_pnl / (avg * size * mult) * 100) if avg else None,
+            "open_pnl_pct": pct_of(open_pnl, avg, size, mult),
             "day_pnl": _f(p.get("currentDayProfitLoss")), "held": _held(p, side, qty),
             "stop_price": ((min if side == "LONG" else max)(stop_prices) if stop_prices else None),
             "stop_best": ((max if side == "LONG" else min)(stop_prices) if stop_prices else None),
             "target_price": ((max if side == "LONG" else min)(o.price for o in targets) if targets else None),
             "stop_qty": covered, "protection": protection, "pnl_at_stop": at_stop,
+            "exit_tif": _exits_tif(pend, sym, side),     # DAY | GTC | MIXED, None with no working stop or target
             "trail": trail,     # Schwab-held trailing stop; the poller adds its estimated level
             # Every live target (a two-target bracket has two), nearest first.
             "targets_all": sorted(({"price": o.price, "qty": o.qty} for o in targets),
@@ -175,6 +197,12 @@ def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: 
             # Partial exits of the current round trip so far: net $ (None when a basis is unknown).
             "realized_qty": open_trade.exit_qty if open_trade else 0.0,
             "realized": open_trade.net if open_trade and open_trade.exit_qty else None,
+            # Percents of the partial exits and of the whole round trip (realized + open), against the
+            # round trip's own average entry: realized on the shares sold, total on the largest size held.
+            "realized_pct": (pct_of(open_trade.net, open_trade.avg_entry, open_trade.exit_qty, mult)
+                             if open_trade and open_trade.exit_qty else None),
+            "round_cost": (abs(open_trade.avg_entry * open_trade.max_qty * mult)
+                           if open_trade and open_trade.avg_entry and open_trade.max_qty else None),
             "fill_ids": list(open_trade.fills) if open_trade else [],
         })
     # Stable order: intraday, mixed, carried, then by symbol (rows must not jump as P&L moves).
@@ -194,6 +222,8 @@ def _trade_row(t, fills_by_id: dict[str, Fill]) -> dict:
         "avg_exit": t.avg_exit,
         "gross": None if t.status == "UNRESOLVED" else t.realized,
         "fees": t.fees, "net": t.net,
+        # Net as a percent of the money in the trade at its largest size; none when the P&L is unknown.
+        "pct": None if t.status == "UNRESOLVED" else pct_of(t.net, t.avg_entry, t.max_qty or t.exit_qty, t.multiplier),
         "unresolved_qty": t.unresolved_qty, "multiplier": t.multiplier,
         "hold_seconds": (t.closed - t.opened).total_seconds() if t.closed and t.opened else None,
         "fill_ids": list(t.fills),     # Schwab fills of this round trip (journal entries anchor to them)
@@ -314,9 +344,11 @@ def build_state(*, account: dict | None, orders: list[dict], txns: list[dict], q
     open_by = {h: sum(p["open_pnl"] for p in positions if p["held"] == h)
                for h in ("INTRADAY", "MIXED", "CARRIED")}
     cb = acct.get("currentBalances") or {}
+    acct_num = str(acct.get("accountNumber") or "").strip()
 
     return {
         "generated": now.isoformat(),
+        "account": f"...{acct_num[-4:]}" if len(acct_num) >= 4 else None,
         "today": eq_today.isoformat(),
         "futures_session": fut_today.isoformat(),
         "auth_hours_left": auth_hours_left,
@@ -340,6 +372,8 @@ def build_state(*, account: dict | None, orders: list[dict], txns: list[dict], q
         },
         "positions": positions,
         "orders": [_order_row(p, quotes) for p in pend],
+        # Partly filled brackets whose stop and targets still wait at Schwab (Protect fill).
+        "stuck_entries": stuck_entries(orders, known_terminal),
         "closed": [_trade_row(t, fills_by_id) for t in closed_today],
         "futures": {
             "observed_net_today": {k: v for k, v in fut_net.items() if abs(v) > 1e-9},

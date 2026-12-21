@@ -3,6 +3,8 @@ version: 2
 updates:
   - package-ecosystem: pip
     directory: /
+    # requirements use ">=" floors: only bump one when a new release falls outside it (no floor-raising PRs)
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
     groups:

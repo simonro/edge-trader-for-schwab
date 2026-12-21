@@ -14,7 +14,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from .bars import BarStore
-from .engine import BAR_RULES, RULE_LABEL, Engine, clean_settings, positions_from_state
+from .engine import BAR_RULES, RULE_LABEL, Engine, clean_settings, is_stock, positions_from_state
 from .signals import CONFIRMED, NOT_CHECKED, BarSignals, et
 
 log = logging.getLogger("companion.watch")
@@ -54,6 +54,7 @@ class Watch:
         self._feed: deque[dict] = deque(maxlen=FEED)
         for a in reversed(store.watch_alerts_recent(FEED, clock() - 86400)):
             self._feed.append(a)
+        self._unread: set[str] = set()       # held stocks whose stop / target orders could not be read
         self._blind: dict[str, str] = {}     # held stocks the rules cannot see right now, and why
         self._carried: set[str] = set()      # symbols private mode hides, from the same state as everything else
         # Optional (companion/charts). chart_symbols(): the symbols a chart shows, most wanted first:
@@ -111,6 +112,8 @@ class Watch:
             carried = {p.get("symbol") for p in st["positions"] if p.get("held") != "INTRADAY"}
             with self._lock:
                 self._carried = carried
+                self._unread = {p.get("symbol") for p in st["positions"]
+                                if p.get("protection") == "UNKNOWN" and is_stock(p)}
         self.engine.on_state(positions, ok, reason, bool(flags.get("regular")))
         if not ok:
             self._settle()                   # early alerts are still settled, or said to be unchecked
@@ -363,7 +366,8 @@ class Watch:
         hidden = hidden or set()
         now, now_ms = self._mono(), self._clock() * 1000.0
         with self._lock:
-            quotes, feed, blind = dict(self._quotes), list(self._feed), dict(self._blind)
+            quotes, feed = dict(self._quotes), list(self._feed)
+            blind = {**{s: "stop and target not known" for s in self._unread}, **self._blind}
         l1 = {}
         for sym, v in quotes.items():
             if sym in hidden:

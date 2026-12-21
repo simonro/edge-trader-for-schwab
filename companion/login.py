@@ -73,11 +73,16 @@ def _run(args) -> None:
     try:
         r = client.linked_accounts()
         r.raise_for_status()
-        n = len(r.json() or [])
+        accts = r.json() or []
+        n = len(accts)
         print(f"  [ OK ] linked accounts: {n}")
-        if n != 1:
-            print("         Edge Trader uses one account. With several linked accounts it trades only the first "
-                  "one the dashboard shows.")
+        if accts:
+            chosen = schwab.select_account(accts)
+            masked = schwab.mask_account(chosen.get("accountNumber", ""))
+            if schwab.configured_account():
+                print(f"         Selected account via SCHWAB_ACCOUNT: {masked}")
+            elif n != 1:
+                print(f"         Edge Trader uses one account. Using the first ({masked}); set SCHWAB_ACCOUNT in .env to pick another.")
     except Exception as exc:
         ok = False
         print(f"  [FAIL] linked accounts: {exc}")

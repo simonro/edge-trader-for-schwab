@@ -50,6 +50,14 @@ HISTORY_EVERY = 2.0        # seconds between two chart reads at the very least
 HISTORY_LIMITED = 300.0    # after any 429: no chart reads for this long
 QUOTE_SYMBOLS = 200        # symbols in the one batched quote read
 DETAILS_PER_SWEEP = 3
+# GTC exits of an earlier day (see _gtc_due). Read again slowly: each read is out of the minute's budget.
+NEW_GTC_PER_SWEEP = 8      # not read yet since the start: these do not wait in line
+GTC_PER_SWEEP = 4
+GTC_EVERY = 90.0           # a held symbol's, while nothing happens
+GTC_STALE = 270.0          # not read for this long: its position shows protection UNKNOWN
+GTC_DAYS = 185             # how far back the saved ones are looked up: Schwab lets a GTC order work about 180 days
+GONE_AFTER = 300.0         # "no such order" for this long before a saved one is let go
+RECHECK_AFTER = 10.0       # seconds after an action on the symbol until a read is sure to show its result
 
 INTERVALS = {"account": 5, "orders_today": 5, "orders_sweep": 30, "transactions": 10,
              "quotes": 3, "corrections": 600, "hours": 1800}
@@ -72,11 +80,17 @@ class Poller:
         self.store = store or Store()
         self.client = None
         self.account_hash: str | None = None
+        self.linked_count = 0             # linked accounts: the header names the account only when there are several
+        self._fatal_account_error: bool = False
         self.account: dict | None = None
         self.orders_today: dict[int, dict] = {}
         self.orders_sweep: dict[int, dict] = {}
         self.orders_followed: dict[int, dict] = {}   # final state of vanished orders
         self.followed_at: dict[int, float] = {}      # when each followed order was last asked
+        self.followed_ok: dict[int, float] = {}      # ... and when it last answered
+        self.follow_fails: dict[int, int] = {}       # failed reads in a row
+        self.follow_gone: dict[int, tuple[int, float]] = {}      # "no such order" answers in a row, since when
+        self.gtc_open: dict[int, dict] = self._gtc_saved()       # orders with an unfinished GTC part, last copy
         self.spread_follow: list[int] = []           # companion spread orders to ask about (private)
         self.quotes: dict = {}
         self.trail_best: dict[int, float] = {}   # trailing stop order id -> best price seen
@@ -207,13 +221,32 @@ class Poller:
             return False
         self.client = client
         accts = self._call("account", lambda: client.linked_accounts())
-        if isinstance(accts, list) and len(accts) > 1:
-            log.warning("%d linked accounts: the companion uses the first one", len(accts))
-        if not accts or not isinstance(accts, list) or "hashValue" not in accts[0]:
+        if not accts or not isinstance(accts, list):
             self.client = None   # retry discovery next time; never poll without an account
             self.status = "could not list linked accounts"
             return False
-        self.account_hash = accts[0]["hashValue"]
+        if not schwab.configured_account() and not (isinstance(accts[0], dict) and accts[0].get("hashValue")):
+            self.client = None   # a bad answer, not a setting: retry discovery next time
+            self.status = "could not list linked accounts"
+            return False
+        if len(accts) > 1 and not schwab.configured_account():
+            log.warning("%d linked accounts: the companion uses the first one (set SCHWAB_ACCOUNT in .env to pick)", len(accts))
+        try:
+            chosen = schwab.select_account(accts)
+        except ValueError as e:
+            self.client = None
+            self._fatal_account_error = True
+            self.status = f"account: {e}"
+            return False
+        h = chosen["hashValue"]
+        err = self.store.check_or_bind_account(h, str(chosen.get("accountNumber") or ""))
+        if err:
+            self.client = None
+            self._fatal_account_error = True
+            self.status = err
+            return False
+        self.account_hash = h
+        self.linked_count = len(accts)
         if self.trader is not None:
             self.trader.expected_hash = self.account_hash      # orders only to the account shown
         return True
@@ -263,6 +296,8 @@ class Poller:
             self.store.save_orders(data)
             self.terminal |= terminal_ids(data)
             self.orders_today = {o["orderId"]: o for o in data}
+            self._gtc_update(data)
+            self._follow(self._gtc_due(touched_only=True))
         elif name == "orders_sweep":
             found: dict[int, dict] = {}
             for status in SWEEP_STATUSES:
@@ -278,11 +313,14 @@ class Poller:
             self.orders_sweep = found
             # Orders followed earlier while still live are asked again, oldest first, so a stop that
             # was cancelled later never keeps counting as protection.
-            stale = sorted((oid for oid in self.orders_followed if oid not in found and oid not in self.orders_today),
+            self._gtc_update([*found.values(), *self.orders_today.values()])
+            gtc = self._gtc_due()
+            stale = sorted((oid for oid in self.orders_followed if oid not in found and oid not in self.orders_today
+                            and oid not in self.gtc_open),
                            key=lambda o: self.followed_at.get(o, 0.0))      # least recently asked first
             # A companion spread's own orders come first: their final fills settle the spread.
             spread = [o for o in self.spread_follow if o not in found and o not in self.orders_today]
-            self._follow(list(dict.fromkeys(spread + vanished + stale))[:DETAILS_PER_SWEEP])
+            self._follow(list(dict.fromkeys(gtc + (spread + vanished + stale)[:DETAILS_PER_SWEEP])))
         elif name == "transactions":
             if not self._fetch_transactions(name, self._session_start_utc() - timedelta(hours=1), now):
                 return False
@@ -310,18 +348,102 @@ class Poller:
         self._ok(name)
         return True
 
+    def _gtc_saved(self) -> dict[int, dict]:
+        """The saved orders with an unfinished GTC part: after a restart, a stop that went on working
+        overnight is known (and asked about) before any list read has answered."""
+        from .trading import _has_open
+        since = (datetime.now(timezone.utc) - timedelta(days=GTC_DAYS)).strftime("%Y-%m-%dT%H:%M:%S")
+        return {o["orderId"]: o for o in self.store.gtc_orders(since) if _has_open(o, gtc=True)}
+
+    def _gtc_update(self, seen: list[dict]) -> None:
+        """Keep the list of orders with an unfinished GTC part."""
+        from .trading import _has_open
+        for o in seen:
+            if _has_open(o, gtc=True, known=self.terminal):
+                self.gtc_open[o["orderId"]] = o
+            else:
+                self.gtc_open.pop(o["orderId"], None)
+
+    def _held(self) -> set[str]:
+        return {(p.get("instrument") or {}).get("symbol") for p in
+                ((self.account or {}).get("securitiesAccount") or {}).get("positions") or []}
+
+    def _gtc_hidden(self) -> list[int]:
+        """GTC orders that neither list read returned. They work under a bracket entry that is FILLED
+        itself, so a read by status may not list them, and today's read starts too late."""
+        return [oid for oid in list(self.gtc_open) if oid not in self.orders_sweep and oid not in self.orders_today]
+
+    def _gtc_due(self, touched_only: bool = False) -> list[int]:
+        """Which of those to read now: after an action on their symbol, when never read (a failed read
+        waits longer each time), then each again on a slow turn. Held symbols and the longest waiting
+        first, so one that cannot be read never keeps the others out."""
+        from .trading import order_symbols
+        now, held = time.monotonic(), self._held()
+        touched = getattr(self.trader, "touched", None) or {}
+        due = []
+        for oid in self._gtc_hidden():
+            syms, asked = order_symbols(self.gtc_open.get(oid) or {}), self.followed_at.get(oid)
+            mine = bool(syms & held)
+            act = max((touched.get(s, 0.0) for s in syms), default=0.0)
+            acted = bool(act) and (asked is None or asked < act + RECHECK_AFTER)
+            fails = self.follow_fails.get(oid, 0)
+            wait = (min(30 * 2 ** fails, 60 if mine else 600) if fails else GTC_EVERY if mine else 300.0) - 5
+            if acted or (not touched_only and (asked is None or now - asked >= wait)):
+                due.append((not acted, not mine, asked or 0.0, -oid, oid))
+        new = sum(1 for d in due if self.followed_at.get(d[-1]) is None)
+        return [d[-1] for d in sorted(due)][:max(GTC_PER_SWEEP, min(new, NEW_GTC_PER_SWEEP))]
+
+    def _gtc_unread(self) -> dict[int, set[str]]:
+        """GTC orders whose state is not known now: never read since the start, or not for a while.
+        Their positions must show protection UNKNOWN, never "no stop" and never an old "full"."""
+        from .trading import order_symbols
+        now = time.monotonic()
+        return {oid: order_symbols(self.gtc_open.get(oid) or {}) for oid in self._gtc_hidden()
+                if oid not in self.orders_followed or now - self.followed_ok.get(oid, float("-inf")) > GTC_STALE}
+
+    def _unread_symbols(self) -> set[str]:
+        return {s for syms in self._gtc_unread().values() for s in syms}
+
+    def _mark_unread(self, st: dict) -> None:
+        unread = self._gtc_unread()
+        never = {s for oid, syms in unread.items() if oid not in self.orders_followed for s in syms}
+        stale = {s for oid, syms in unread.items() if oid in self.orders_followed for s in syms}
+        for p in st.get("positions") or []:
+            if p.get("symbol") in stale or (p.get("symbol") in never and p.get("protection") != "FULL"):
+                p["protection"], p["exit_tif"] = "UNKNOWN", "UNKNOWN"
+
     def _follow(self, order_ids: list[int]) -> None:
-        """Orders that left the working set: fetch their final state once."""
+        """Orders that left the working set: fetch their final state, and keep the ones still working (a
+        filled entry whose stop or target still works counts as working)."""
+        from .trading import _has_open
         for oid in order_ids:
             self.followed_at[oid] = time.monotonic()
             data = self._call("order_details", lambda o=oid: self.client.order_details(self.account_hash, o))
-            if isinstance(data, dict) and data.get("orderId"):
+            if isinstance(data, dict) and data.get("orderId") == oid:
+                self.follow_fails.pop(oid, None)
+                self.follow_gone.pop(oid, None)
+                self.followed_ok[oid] = time.monotonic()
                 self.store.save_orders([data])
                 self.terminal |= terminal_ids([data])
-                if data.get("status") not in TERMINAL:
+                self._gtc_update([data])
+                if _has_open(data, known=self.terminal):
                     self.orders_followed[oid] = data
                 else:
                     self.orders_followed.pop(oid, None)
+                continue
+            self.follow_fails[oid] = self.follow_fails.get(oid, 0) + 1
+            # "No such order" (404, or 400 for an id of another account), every time, for minutes: let it go.
+            # Anything else (an outage, a rate limit) proves nothing and starts this count over.
+            if self.fresh["order_details"]["error"] not in ("HTTP 404", "HTTP 400"):
+                self.follow_gone.pop(oid, None)
+                continue
+            n, first = self.follow_gone.get(oid, (0, time.monotonic()))
+            self.follow_gone[oid] = (n + 1, first)
+            if n + 1 >= 3 and time.monotonic() - first >= GONE_AFTER:
+                log.warning("order %s: Schwab does not know it (asked %d times), no longer followed", oid, n + 1)
+                self.gtc_open.pop(oid, None)
+                self.orders_followed.pop(oid, None)
+                self.follow_gone.pop(oid, None)
 
     def _record_prev_session(self, data: dict) -> None:
         day = session_day(datetime.now(timezone.utc), "EQUITY").isoformat()
@@ -368,6 +490,14 @@ class Poller:
         merged = dict(self.orders_followed)
         merged.update(self.orders_sweep)
         merged.update(self.orders_today)   # the 5 s call is fresher
+        return list(merged.values())
+
+    def order_snapshot(self) -> list[dict]:
+        """What an order action starts from: the merged orders plus the last copy of GTC orders that could
+        not be read. The trader reads those again itself and sends nothing when it cannot either."""
+        known = dict(self.gtc_open)          # one copy: the poller thread changes it meanwhile
+        merged = {oid: known[oid] for oid in self._gtc_hidden() if oid in known}
+        merged.update({o["orderId"]: o for o in self._merged_orders()})
         return list(merged.values())
 
     def _fresh(self, name: str) -> bool:
@@ -433,7 +563,10 @@ class Poller:
                          freshness=self.fresh, history_complete=self.history_complete,
                          orders_fresh=self._orders_fresh(), auth_hours_left=schwab.auth_hours_left(),
                          known_terminal=self.terminal)
+        self._mark_unread(st)
         self.last_rebuild = now_iso()
+        if self.linked_count < 2:
+            st["account"] = None          # one account: nothing to tell apart, and no digits on screen
         st["status"] = self.status
         st["last_rebuild"] = self.last_rebuild
         st["market_hours"] = self.hours
@@ -463,13 +596,20 @@ class Poller:
                     midnight.astimezone(timezone.utc).isoformat())]
                 # The journal keys a spread's entry on its own fills (open workbench and Closed today row).
                 self.trader.spreads.attach_fill_ids(st["spreads"] + st["spreads_closed"])
+                try:        # verticals opened in thinkorswim: one row each on the page, nothing reserved
+                    st["outside_spreads"] = self.trader.spreads.outside(merged, st.get("positions") or [],
+                                                                        datetime.now(ET).date())
+                except Exception:
+                    log.exception("recognizing outside spreads failed")
+                    st["outside_spreads"] = []
             st["trading"] = self.trader.status()
             st["brackets"] = self.trader.brackets(
                 today, pending_orders(self._merged_orders(), self.terminal), positions,
-                self._orders_fresh() and self._fresh("account"))
+                self._orders_fresh() and self._fresh("account"), self._unread_symbols())
             ticket_pnl(st["brackets"], st.get("positions") or [], st.get("closed") or [])
             self._add_r_and_log(st, today, txns)
             self._auto_be(st)
+            self._rest_rebuild(st)
         self._trail_estimates(st)
         if self.watch is not None:
             try:
@@ -563,7 +703,57 @@ class Poller:
             p["auto_be"]["state"] = "SENDING"
             threading.Thread(target=self.trader.auto_breakeven, name=f"auto-be-{p['symbol']}", daemon=True,
                              args=(r["ticket_id"], p["symbol"], p["side"], r["entry"],
-                                   self._merged_orders(), set(self.terminal))).start()
+                                   self.order_snapshot(), set(self.terminal))).start()
+
+    def _rest_rebuild(self, st: dict) -> None:
+        """"Keep working" partial limits (Simon, 2026-12-21): when Schwab's order list shows one FILLED,
+        claim it and hand the one stop + target send to the trader in its own thread. One that ended any
+        other way, filled after the session, or was left SENDING by a stopped app becomes SKIPPED or
+        CHECK here, with nothing sent. Each position carries its latest row today (`rest_rebuild`) so
+        the page can say what happens and what happened. Errors never break the rebuild."""
+        from .trading import market_open
+        store = self.trader.store
+        try:
+            def mark(row, state, text):
+                if store.set_rest_rebuild(row["order_id"], state, text, only_from=row["state"]):
+                    store.log_action("rest_rebuild", row["symbol"], row["order_id"], state, text)
+            if not getattr(self, "_rest_recovered", False):
+                self._rest_recovered = True
+                for row in store.rest_rebuilds("SENDING"):      # the app stopped while it was sending
+                    mark(row, "CHECK", f"The app stopped while putting the stop back on {row['symbol']}: it MAY have "
+                                       "been sent. Check thinkorswim.")
+            today = datetime.now(ET).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+            rows = store.rest_rebuilds("PENDING")
+            live = self._fresh("account") and self._orders_fresh()
+            is_open = market_open()
+            by_id = {o.get("orderId"): o for o in self._merged_orders()}
+            for row in rows:
+                oid, sym = row["order_id"], row["symbol"]
+                o = by_id.get(oid)
+                stt = (o or {}).get("status")
+                if row["created"] < today.isoformat():
+                    mark(row, "CHECK", f"The Keep working limit on {sym} was not seen filled the day it was sent: "
+                                       "no stop was put back. Check that it has a stop.")
+                elif stt == "REPLACED":
+                    mark(row, "CHECK", f"The Keep working limit on {sym} was changed outside the app: its stop will "
+                                       f"NOT come back by itself. {sym} has NO STOP: set one.")
+                elif stt in TERMINAL and stt != "FILLED":
+                    mark(row, "SKIPPED", f"The Keep working limit on {sym} ended {stt}: no stop was put back.")
+                elif stt == "FILLED" and not is_open:
+                    mark(row, "CHECK", f"The Keep working limit on {sym} filled at the close: the stop was NOT put "
+                                       f"back. {sym} has NO STOP: set one.")
+                elif stt == "FILLED" and live:
+                    if store.set_rest_rebuild(oid, "SENDING", "limit filled", only_from="PENDING"):
+                        threading.Thread(target=self.trader.rest_rebuild, name=f"rest-rebuild-{sym}", daemon=True,
+                                         args=(oid, self.order_snapshot(), set(self.terminal))).start()
+            latest = {r["symbol"]: r for r in store.rest_rebuilds(since=today.isoformat())}
+            for p in st.get("positions") or []:
+                r = latest.get(p["symbol"])
+                if r:
+                    p["rest_rebuild"] = {"state": r["state"], "stop": r["stop"], "target": r["target"],
+                                         "detail": r["detail"], "order_id": r["order_id"]}
+        except Exception:
+            log.exception("rest rebuild check failed")
 
     def _add_r_and_log(self, st: dict, orders_today: list[dict], txns: list[dict]) -> None:
         """Live R on each position (frozen basis from the companion ticket) and a per-symbol
@@ -628,9 +818,12 @@ class Poller:
         while not self._stop.is_set():
             try:
                 if self.client is None:
+                    if self._fatal_account_error:
+                        self._stop.wait(60)
+                        continue
                     if not self._connect():
                         self._publish_status()
-                        self._stop.wait(30)
+                        self._stop.wait(60 if self._fatal_account_error else 30)
                         continue
                     self.status = "loading 60 days of fills"
                     self._publish_status()
@@ -723,6 +916,8 @@ class Poller:
         with self._lock:
             st = dict(self.state)
             st["status"] = self.status
+            if self.status not in ("starting", "loading 60 days of fills"):
+                st.pop("booting", None)
             st["auth_hours_left"] = schwab.auth_hours_left()
             st["freshness"] = self.fresh
             st["last_rebuild"] = self.last_rebuild

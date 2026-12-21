@@ -265,7 +265,7 @@
     let left = sym ? `<span class="m">No open position in ${esc(sym)}</span>` : `<span class="m">Type a symbol, or click a trade</span>`;
     if (p) {
       const lr = p.r && p.r.live_r != null ? `<span class="mono ${cls(p.r.live_r)}">${p.r.live_r > 0 ? "+" : ""}${Number(p.r.live_r).toFixed(2)}R</span>` : `<span class="m">no R</span>`;
-      left = `<span class="m">${p.side === "LONG" ? "Long" : "Short"} ${qty(p.qty)} @ ${px(p.avg_price)}</span><span class="m">open</span><b class="${cls(p.open_pnl)}">${money(p.open_pnl)}</b>${lr}`;
+      left = `<span class="m">${p.side === "LONG" ? "Long" : "Short"} ${qty(p.qty)} @ ${px(p.avg_price)}</span><span class="m">open</span><b class="${cls(p.open_pnl)}">${money(p.open_pnl)}</b>${pctS(p.open_pnl_pct)}${lr}`;
     }
     const rz = st?.summary?.realized;
     const day = rz ? `<span class="pd-day"><span class="m">Realized today</span><span class="mono ${cls(rz.net)}">${money(rz.net)}</span>${rz.complete === false ? `<span class="m" title="Some closes are estimated or not resolved yet">(incomplete)</span>` : ""}</span>` : "";
@@ -355,8 +355,8 @@
       const t = (pos.targets_all || []).map(x => px(x.price)).join(", ");
       const lr = pos.r && pos.r.live_r != null ? `<b class="${cls(pos.r.live_r)}">${pos.r.live_r > 0 ? "+" : ""}${Number(pos.r.live_r).toFixed(2)}R</b>` : `<span class="m">no R</span>`;
       l1 = `<span><b>${esc(pos.display)}</b> <span class="m">${pos.side === "LONG" ? "long" : "short"} ${qty(pos.qty)} at ${px(pos.avg_price)}</span></span>`
-        + `<span class="pnl"><b class="${cls(pos.open_pnl)}">${money(pos.open_pnl)}</b> ${lr}</span>`;
-      l2 = `<span><span class="m">Stop</span> <b class="${pos.trail || pos.stop_price != null ? "" : "r"}">${pos.trail ? "trailing" : pos.stop_price != null ? px(pos.stop_price) : "NONE"}</b>`
+        + `<span class="pnl"><b class="${cls(pos.open_pnl)}">${money(pos.open_pnl)}</b>${pctS(pos.open_pnl_pct)} ${lr}</span>`;
+      l2 = `<span><span class="m">Stop</span> <b class="${pos.trail || pos.stop_price != null ? "" : "r"}">${pos.trail ? "trailing" : pos.stop_price != null ? px(pos.stop_price) : pos.protection === "UNKNOWN" ? "NOT KNOWN" : "NONE"}</b>`
         + ` <span class="m">Target</span> <b>${t || "none"}</b></span>`;
     } else l1 += `<span></span>`;
     const html = `<div class="ln">${l1}</div><div class="ln">${l2}<span>${day}</span></div>`;

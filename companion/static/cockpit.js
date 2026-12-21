@@ -59,9 +59,23 @@
       out.push({lvl: "bad", sel: p ? esc(sym) : null, html: `<b>${esc(p ? (p.asset_type === "OPTION" ? p.display : sym) : sym)}</b> unclear close, partial or add: check thinkorswim, then Resolve`,
                 btn: `<button type="button" class="btn sm" data-resolve-close="${esc(sym)}">Resolve</button>`});
     }
+    // A partly filled bracket: its stop and targets wait at Schwab until the entry fills completely.
+    const stuck = new Set();
+    for (const x of stuckNow(st)) {
+      stuck.add(x.symbol);
+      const held = (st.positions || []).some(p => p.symbol === x.symbol);
+      out.push({lvl: "bad", sel: held ? esc(x.symbol) : null, html: stuckLine(x), btn: protectBtn(x)});
+    }
     for (const p of st.positions || []) {
       const name = p.asset_type === "OPTION" ? p.display : p.symbol, sel = esc(p.symbol);
+      if (stuck.has(p.symbol) && noStop(p)) continue;   // said by the line above, with its fix
       const n = `${qty(Math.abs(p.qty))} ${p.asset_type === "OPTION" ? "ct" : "sh"}`;
+      // A Keep working limit whose stop did not come back (or MAY have): say why, once, instead of the plain line.
+      const rr = p.rest_rebuild;
+      if (rr && (rr.state === "CHECK" || (rr.state === "SKIPPED" && noStop(p)))) {
+        out.push({lvl: "bad", sel, html: `<b>${esc(name)}</b> ${esc(rr.detail || "stop not put back after the Keep working limit")}`});
+        if (noStop(p)) continue;
+      }
       if (noStop(p)) {
         if (byChoice(p)) calm.push({sel, html: `${esc(name)} ${n} · no stop by choice`,
                                     btn: `<button type="button" class="lnk" data-nostop="${esc(nsKey(p))}" data-on="0" title="Show the no-stop alarm again">undo</button>`});
@@ -135,6 +149,8 @@
   // LD: the line being dragged or waiting for Send. {sym, kind: "stop" | "target", from, price, dragging}
   let LD = null;
   const dirOf = p => p.side === "LONG" ? 1 : -1;
+  // The % a level is from the entry, in the trade's favor (= the P&L there as a % of the money in the trade).
+  const pcAt = (p, entry, v) => entry > 0 && v != null ? (v - entry) * dirOf(p) / entry * 100 : null;
   function levels(p) {
     const r = p.r, d = dirOf(p), entry = r ? r.entry : p.avg_price;
     const tg = (p.targets_all || []).length ? p.targets_all.map(t => ({price: t.price, qty: t.qty})) : p.target_price != null ? [{price: p.target_price}] : [];
@@ -155,7 +171,7 @@
     }
     tg.forEach((t, i) => L.push({k: "target", v: t.price, drag: tg.length === 1, qty: t.qty ?? Math.abs(p.qty),
                                  name: tg.length > 1 ? `target ${i + 1}` : "target"}));
-    for (const x of L) { x.r = rOf(x.v); x.pnl = pnlAt(x.v, (x.k === "stop" || x.k === "target") && x.qty > 0 ? x.qty : null); }
+    for (const x of L) { x.r = rOf(x.v); x.pnl = pnlAt(x.v, (x.k === "stop" || x.k === "target") && x.qty > 0 ? x.qty : null); x.pc = pcAt(p, entry, x.v); }
     return {L, entry, d, r};
   }
   function range(p, L, extra = []) {
@@ -198,7 +214,7 @@
     return `<div class="ldchip ${isStop ? "s" : "t"}">
       <div class="l1">${what} ${LD.from != null ? `${fmt(p, LD.from)} <span class="ar">to</span> ` : ""}<b class="num">${fmt(p, v)}</b></div>
       <div class="l2">${through ? `<span class="neg">Through the market (${isStop ? "it would fill at once" : "use Close or Partial"}).</span>`
-        : `if it fills <b class="num ${cls(pnl)}">${money(pnl)}</b>${rr != null ? ` <span class="num ${cls(rr)}">${fmtR(rr)}</span>` : ""} · ${qty(n)}${n !== Math.abs(p.qty) ? `/${qty(Math.abs(p.qty))}` : ""} ${unitSh(p)} · ${how}`}</div>${through ? "" : delta}
+        : `if it fills <b class="num ${cls(pnl)}">${money(pnl)}</b>${rr != null ? ` <span class="num ${cls(rr)}">${fmtR(rr)}</span>` : ""}${pctS(pcAt(p, entry, v))} · ${qty(n)}${n !== Math.abs(p.qty) ? `/${qty(Math.abs(p.qty))}` : ""} ${unitSh(p)} · ${how}`}</div>${through ? "" : delta}
       ${uncov ? `<div class="l2 amb">${qty(uncov)} ${unitSh(p)} stay without a stop.</div>` : ""}
       <div class="l3">${send}<button type="button" class="btn ld-cancel">Cancel</button><span class="mut">↑ ↓ one tick · Esc</span></div></div>`;
   }
@@ -222,6 +238,7 @@
     const sym = p.symbol, lv = levels(p), {L, entry, d} = lv, q = p.quote || {};
     if (p.last == null) return `<div class="ladder empty">No price yet.</div>`;
     const last0 = p.last;
+    const unk = p.protection === "UNKNOWN";      // the orders could not be read: an empty slot is not "no stop"
     const noStopNow = p.stop_price == null && !p.trail;
     const noTgt = !(p.targets_all || []).length && p.target_price == null;
     const away = Math.max(lv.r ? lv.r.rps : 0, last0 * 0.01, p.asset_type === "OPTION" ? 0.05 : 0.02);
@@ -253,7 +270,7 @@
     // Exit cards: the stop and targets, or an empty slot that invites one.
     const cards = [];
     const uncov = p.stop_qty > 0 && p.stop_qty < Math.abs(p.qty) ? Math.abs(p.qty) - p.stop_qty : 0;
-    const exitInfo = x => `${x.k === "stop" && uncov ? `<span class="amb">${qty(uncov)} uncovered</span> · ` : ""}${x.pnl != null ? `<span class="num ${cls(x.pnl)}">${money(x.pnl)}</span>` : ""}${x.r != null ? ` <span class="num ${cls(x.r)}">${fmtR(x.r)}</span>` : ""}${x.qty != null && x.qty < Math.abs(p.qty) ? ` <span class="mut">· ${qty(x.qty)}/${qty(Math.abs(p.qty))}</span>` : ""}`;
+    const exitInfo = x => `${x.k === "stop" && uncov ? `<span class="amb">${qty(uncov)} uncovered</span> · ` : ""}${x.pnl != null ? `<span class="num ${cls(x.pnl)}">${money(x.pnl)}</span>` : ""}${x.r != null ? ` <span class="num ${cls(x.r)}">${fmtR(x.r)}</span>` : ""}${pctS(x.pc)}${x.qty != null && x.qty < Math.abs(p.qty) ? ` <span class="mut">· ${qty(x.qty)}/${qty(Math.abs(p.qty))}</span>` : ""}`;
     for (const x of L) {
       if (x.k === "stop") cards.push({k: "stop", v: x.v, drag: true, title: x.name, info: exitInfo(x),
         tools: actionBtn(`be:${sym}`, "B/E", "be", {symbol: sym}, "", false, "sm") + actionBtn(`trl1:${sym}`, "Trail 1R", "trail", {symbol: sym, unit: "R", value: 1, basis: "MARK"}, "", noR, "sm")});
@@ -262,9 +279,10 @@
         why: x.drag ? "" : "Two targets: drag is off (it would replace both). Use the R buttons or Replace target."});
     }
     if (noStopNow) cards.push({k: "stop", slot: true, v: slotStopV, drag: true,
-      title: byChoice(p) ? "No stop by choice" : "NO STOP", info: `<span class="mut">drag to set one</span>`, tools: ""});
+      title: byChoice(p) ? "No stop by choice" : unk ? "Stop not known" : "NO STOP",
+      info: `<span class="mut">${unk ? "orders not read: check thinkorswim" : "drag to set one"}</span>`, tools: ""});
     if (noTgt) cards.push({k: "target", slot: true, v: slotTgtV, drag: true,
-      title: "No target", info: `<span class="mut">drag to set one</span>`, tools: ""});
+      title: unk ? "Target not known" : "No target", info: `<span class="mut">${unk ? "orders not read" : "drag to set one"}</span>`, tools: ""});
     const slots = cards.filter(c => c.slot);
     const placed = cards.filter(c => !c.slot);
     placed.forEach(c => { c.y = Yp(c.v); });
@@ -411,8 +429,8 @@
     const size = Math.abs(p.qty) + p.realized_qty, risk = r ? r.rps * size * (p.multiplier || 1) : null;
     const tR = total != null && risk ? total / risk : null;
     return `<div class="h parts" title="Realized: the partial exits of this round trip, net of fees. Total: realized plus open P&L${r ? `; R against 1R on ${qty(size)} ${p.asset_type === "OPTION" ? "contracts" : "shares"}` : ""}.">
-      <span class="k">Realized <b class="num ${cls(p.realized)}">${p.realized == null ? "unknown" : money(p.realized)}</b> <span class="mut">${qty(p.realized_qty)} ${p.asset_type === "OPTION" ? "ct" : "sh"}</span></span>
-      <span class="k">Total <b class="num ${cls(total)}">${total == null ? "unknown" : money(total)}</b>${tR != null ? ` <b class="num ${cls(tR)}">${fmtR(tR)}</b>` : ""}</span></div>`;
+      <span class="k">Realized <b class="num ${cls(p.realized)}">${p.realized == null ? "unknown" : money(p.realized)}</b>${p.realized == null ? "" : pctS(p.realized_pct)} <span class="mut">${qty(p.realized_qty)} ${p.asset_type === "OPTION" ? "ct" : "sh"}</span></span>
+      <span class="k">Total <b class="num ${cls(total)}">${total == null ? "unknown" : money(total)}</b>${tR != null ? ` <b class="num ${cls(tR)}">${fmtR(tR)}</b>` : ""}${total != null && p.round_cost ? pctS(total / p.round_cost * 100) : ""}</span></div>`;
   }
   function cockpitWorkspace(p, st) {
     const r = p.r, sym = p.symbol, noR = !r;
@@ -439,7 +457,7 @@
         <div class="id"><span class="sym">${esc(p.display)}</span>
           <span class="tags"><span class="tag ${p.side.toLowerCase()}">${p.side} ${qty(p.qty)}</span>${prot}${p.held !== "INTRADAY" ? `<span class="tag">${p.held}</span>` : ""}${p.ledger === "MISMATCH" ? `<span class="tag est" title="Fill history does not match Schwab's quantity yet">ledger?</span>` : ""}</span>
           <div class="sub">${r ? "companion ticket" : "opened outside the ticket"}${p.opened ? ` · opened ${tET(p.opened)}` : ""} · entry ${px(r ? r.entry : p.avg_price)} · 1R ${r ? `${px(r.rps)} · ${money(r.rps * Math.abs(p.qty) * (p.multiplier || 1), false)}` : "not set"} · at stop ${p.pnl_at_stop == null ? "unknown" : money(p.pnl_at_stop)}</div></div>
-        <div class="hero"><div class="h"><span class="k">Open P&amp;L</span><span class="v num ${cls(p.open_pnl)}">${money(p.open_pnl)}</span></div>
+        <div class="hero"><div class="h"><span class="k">Open P&amp;L</span><span class="v num ${cls(p.open_pnl)}">${money(p.open_pnl)}${pctS(p.open_pnl_pct)}</span></div>
           <div class="h"><span class="k">Live R</span><span class="v num ${r ? cls(r.live_r) : "mut small"}">${r ? fmtR(r.live_r) : "not set"}</span></div>${partsHtml(p, r)}</div>
         <div class="exits">${actionBtn(`sc:${sym}`, `Cancel orders (${nOrders})`, "symcancel", {symbol: sym}, "", nOrders === 0, "danger")}
           ${actionBtn(`cl:${sym}`, "Close position", "close", {symbol: sym}, "", !open, "danger-solid")}</div>

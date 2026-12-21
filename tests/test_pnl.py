@@ -194,3 +194,56 @@ def test_ticket_pnl_follows_the_round_trip_it_opened():
     assert rows[2]["pnl"] == {"state": "PARTIAL", "open": -10.0, "realized": 75.5}
     assert rows[3]["pnl"]["state"] == "CLOSED" and rows[3]["pnl"]["realized"] is None
     assert "pnl" not in rows[4] and "pnl" not in rows[5]
+
+
+# ---- P&L in percent (money in the trade = average entry x size x multiplier) ----------------------
+def _state(txns, account=None):
+    from datetime import datetime, timezone
+    from companion.view import build_state
+    return build_state(account=account, orders=[], txns=txns, quotes={}, prev_session={}, freshness={},
+                       history_complete=True, orders_fresh=True, auth_hours_left=100,
+                       now=datetime(2026, 10, 20, 15, 0, tzinfo=timezone.utc))
+
+
+def test_pct_of():
+    from companion.view import pct_of
+    assert pct_of(50.0, 10.0, 100, 1) == 5.0
+    assert pct_of(-30.0, 2.0, 1, 100) == -15.0          # one option contract bought at 2.00
+    assert pct_of(None, 10.0, 100, 1) is None
+    assert pct_of(10.0, None, 100, 1) is None and pct_of(10.0, 0, 100, 1) is None
+
+
+def test_closed_trade_pct_is_net_over_the_money_in_it():
+    st = _state([txn("2026-10-20T14:00:00+0000", "TSX", 100, 10.0, "OPENING"),
+                 txn("2026-10-20T14:05:00+0000", "TSX", -60, 12.0, "CLOSING", fee=1.0),
+                 txn("2026-10-20T14:06:00+0000", "TSX", -40, 9.0, "CLOSING")])
+    (t,) = st["closed"]
+    assert t["net"] == 79.0 and t["pct"] == 7.9           # 79 on 100 x 10.00
+
+
+def test_closed_short_and_option_pct():
+    st = _state([txn("2026-10-20T14:00:00+0000", "SHX", -50, 20.0, "OPENING"),
+                 txn("2026-10-20T14:05:00+0000", "SHX", 50, 19.0, "CLOSING"),
+                 txn("2026-10-20T14:10:00+0000", "OPT", 2, 1.5, "OPENING", asset="OPTION", mult=100.0),
+                 txn("2026-10-20T14:20:00+0000", "OPT", -2, 3.0, "CLOSING", asset="OPTION", mult=100.0)])
+    by = {t["symbol"]: t for t in st["closed"]}
+    assert by["SHX"]["pct"] == 5.0                        # short 50 @ 20, covered at 19: +50 on 1000
+    assert by["OPT"]["pct"] == 100.0                      # premium 1.50 doubled to 3.00
+
+
+def test_unresolved_close_has_no_pct():
+    st = _state([txn("2026-10-20T14:05:00+0000", "UNR", -10, 12.0, "CLOSING")])
+    (t,) = st["closed"]
+    assert t["status"] == "UNRESOLVED" and t["pct"] is None
+
+
+def test_open_position_partial_and_round_trip_pct():
+    account = {"securitiesAccount": {"positions": [{"instrument": {"symbol": "TSX", "assetType": "EQUITY"}, "longQuantity": 60,
+                              "shortQuantity": 0, "averagePrice": 10.0, "longOpenProfitLoss": 30.0,
+                              "marketValue": 630.0}]}}
+    st = _state([txn("2026-10-20T14:00:00+0000", "TSX", 100, 10.0, "OPENING"),
+                 txn("2026-10-20T14:05:00+0000", "TSX", -40, 12.0, "CLOSING", fee=1.0)], account)
+    (p,) = st["positions"]
+    assert p["open_pnl_pct"] == 5.0                       # 30 on 60 x 10.00
+    assert p["realized"] == 79.0 and p["realized_pct"] == 19.75   # 79 on the 40 sold (400)
+    assert p["round_cost"] == 1000.0                      # the largest size held, 100 x 10.00

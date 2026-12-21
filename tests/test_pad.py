@@ -453,6 +453,8 @@ def test_two_target_entry_button_sends_half_at_the_first_target(trader):
     assert submit_mismatch(b, body, "") is None
     for change in ({"split": 0}, {"split": 0.6}, {"t1_r": 1.5}, {"t1_price": "339.00"}):
         assert submit_mismatch(b, {**body, **change}, ""), change
+    assert submit_mismatch(b, {**body, "exit_tif": "DAY"}, "") is None
+    assert submit_mismatch(b, {**body, "exit_tif": "GTC"}, "")               # a pad button's exits are Day
     assert submit_mismatch(_entry(size=50, stop_mode="cents", stop_cents=0.20), body, "")      # a one-target button
     one = _entry(size=50, stop_mode="cents", stop_cents=0.20)
     req1 = entry_request(one, "BRVO", "", Q); p1 = trader.make_plan(req1, q=dict(Q)).as_dict()

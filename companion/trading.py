@@ -125,6 +125,24 @@ def _all_symbols(o: dict) -> set[str]:
     return {x for x in out if x}
 
 
+def _protect_mismatch(x: dict, expect) -> bool:
+    """True when the stuck entry is no longer what the user confirmed on the page (filled count, stop,
+    trailing offset, target). Protect fill then sends nothing; it only ever refuses."""
+    if not isinstance(expect, dict):
+        return True
+
+    def same(a, b) -> bool:
+        if a is None or b is None:
+            return a is None and b is None
+        try:
+            return abs(float(a) - float(b)) < 1e-6
+        except (TypeError, ValueError):
+            return False
+    return not (same(x["filled"], expect.get("filled")) and same(x["stop"], expect.get("stop"))
+                and same((x["trail"] or {}).get("offset"), expect.get("trail_offset"))
+                and same(x["target"], expect.get("target")))
+
+
 def _symbol(o: dict) -> str | None:
     legs = o.get("orderLegCollection") or []
     return (legs[0].get("instrument") or {}).get("symbol") if legs else None
@@ -292,12 +310,63 @@ def _gtc(duration: str | None) -> bool:
     return str(duration or "").upper() in ("GOOD_TILL_CANCEL", "GTC")
 
 
-def _exit_tif(pend: list, symbol: str, side: str) -> str:
+def _exit_tif(pend: list, symbol: str, side: str, pick: str = "DAY") -> str:
     """The duration a rebuilt exit keeps: GTC when any of the position's working stop/target was GTC
-    (a carried position must not lose its overnight protection to a DAY rebuild), else DAY."""
-    gtc = any(_gtc(p.duration) for p in pend
-              if p.symbol == symbol and p.live and p.exits(side) and p.role in ("STOP", "TARGET"))
-    return "GOOD_TILL_CANCEL" if gtc else "DAY"
+    (a carried position must not lose its overnight protection to a DAY rebuild), else DAY. `pick` (the
+    page's Day / GTC choice) only counts when no stop or target is working: working exits are followed."""
+    mine = [p for p in pend
+            if p.symbol == symbol and p.live and p.exits(side) and p.role in ("STOP", "TARGET")]
+    if not mine:
+        return pick
+    return "GOOD_TILL_CANCEL" if any(_gtc(p.duration) for p in mine) else "DAY"
+
+
+_EXIT_INSTR = {"SELL", "BUY_TO_COVER", "SELL_TO_CLOSE", "BUY_TO_CLOSE"}
+
+
+class Unread(RuntimeError):
+    """An older exit order of the symbol could not be read, so nothing was sent."""
+
+
+BE_UNREAD_MAX = 5  # times an Auto B/E waits for an unreadable older order before it gives up
+OLDER_MAX = 8      # older orders of one symbol read again before an action
+
+
+def pick_tif(value, asset: str | None = "EQUITY") -> tuple[str, str | None]:
+    """(Schwab duration, why not) for a Day / GTC choice from the page. Stocks only; anything that is
+    not exactly DAY or GTC refuses instead of falling back to Day."""
+    v = "DAY" if value in (None, "") else value
+    if v not in ("DAY", "GTC"):
+        return "DAY", "The exits must be Day or GTC. Nothing was sent."
+    if v == "GTC" and asset != "EQUITY":
+        return "DAY", "GTC exits are for stocks only here. Nothing was sent."
+    return ("GOOD_TILL_CANCEL" if v == "GTC" else "DAY"), None
+
+
+def _has_open(o: dict, symbol: str | None = None, gtc: bool = False, known: set | None = None,
+              dead: bool = False, exits: bool = False) -> bool:
+    """Does this order tree still hold an unfinished order (on the symbol; GTC only)? A filled bracket
+    entry is finished itself while its stop and target go on working under it. Under an order that was
+    cancelled, rejected, expired or replaced (`dead`) only a child that really works counts: one left
+    waiting for that parent never will. `known`: order ids already seen finished elsewhere.
+    `exits`: only orders that close something count (stops and targets), not entries."""
+    st = o.get("status")
+    if (o.get("orderLegCollection") and (st in LIVE if dead else st not in TERMINAL)
+            and o.get("orderId") not in (known or ()) and (not gtc or _gtc(o.get("duration")))
+            and any((symbol is None or (l.get("instrument") or {}).get("symbol") == symbol)
+                    and (not exits or l.get("instruction") in _EXIT_INSTR
+                         or (l.get("instruction") == "BUY" and l.get("positionEffect") != "OPENING")) for l in o["orderLegCollection"])):
+        return True
+    dead = dead or (st in TERMINAL and st != "FILLED")
+    return any(_has_open(ch, symbol, gtc, known, dead, exits) for ch in o.get("childOrderStrategies") or [])
+
+
+def order_symbols(o: dict) -> set[str]:
+    """Every symbol in an order tree."""
+    out = {(l.get("instrument") or {}).get("symbol") for l in o.get("orderLegCollection") or []} - {None}
+    for ch in o.get("childOrderStrategies") or []:
+        out |= order_symbols(ch)
+    return out
 
 
 def _units(asset: str | None) -> tuple[str, str]:
@@ -488,6 +557,9 @@ class Trader:
     cooldown_left = None               # set by the poller: seconds left of a 429 pause
     _waited_for = 0.0                  # the 429 pause this trader already waited on
     def __init__(self, store: Store):
+        self.rest_tries: dict[int, int] = {}     # rest rebuild order id -> waits (Schwab not caught up, a read failed)
+        self.be_unread: dict[str, int] = {}      # ticket id -> Auto B/E tries that met an unreadable order
+        self.touched: dict[str, float] = {}      # symbol -> when an action last read its orders (monotonic)
         self.store = store
         self._client = None
         self._hash: str | None = None
@@ -512,6 +584,9 @@ class Trader:
             else:
                 if len(hashes) != 1:
                     raise RuntimeError("several linked accounts and the dashboard has not picked one yet")
+                saved = self.store.get_setting("account_hash")
+                if saved and saved != hashes[0]:
+                    raise RuntimeError("data/companion.db belongs to a different Schwab account")
                 self._hash = hashes[0]
             self._client = client
         return self._client
@@ -674,7 +749,10 @@ class Trader:
         out = {"plan": p.as_dict()}
         if not p.ok:
             return out
-        order = bracket_order(p)
+        tif, bad = pick_tif(req.get("exit_tif"), p.asset)
+        if bad:
+            return {**out, "error": bad}
+        order = bracket_order(p, tif)
         out["order"] = order
         try:
             r = self._logged("preview_order", lambda: self._ensure().preview_order(self._hash, order))
@@ -837,7 +915,10 @@ class Trader:
         elif req.get("expected_trail_offset"):
             return {"ok": False, "error": "Ticket showed a trailing stop but the plan has a fixed one. Review.",
                     "plan": p.as_dict()}
-        order = bracket_order(p)
+        tif, bad = pick_tif(req.get("exit_tif"), p.asset)     # the stop and target only: the entry is always DAY
+        if bad:
+            return {"ok": False, "error": bad, "plan": now.as_dict()}
+        order = bracket_order(p, tif)
         if p.option and p.trail:
             # Schwab does not document trailing stops on options: its preview decides first.
             refused = self._preview_refusal(self._ensure(), order)
@@ -967,6 +1048,217 @@ class Trader:
         results = [self.cancel_entry(oid) for oid in targets]
         return {"ok": all(r["ok"] for r in results), "count": len(targets), "results": results}
 
+    # ---- Protect fill: a partly filled bracket whose exits still wait at Schwab ----------------
+
+    def protect_fill(self, order_id: int, orders: list[dict], known_terminal: set[int],
+                     expect: dict | None = None) -> dict:
+        """Cancel the UNFILLED rest of a partly filled bracket entry, then put one exit OCO (its stop +
+        its farthest target) on the shares that filled. Schwab keeps a TRIGGER's exits waiting until
+        the entry is fully filled, so the filled part had no working stop. On the user's click only;
+        never buys more. See docs/PROTECT_FILL_PLAN.md."""
+        if not self._send_lock.acquire(blocking=False):
+            return {"ok": False, "order_id": order_id, "error": "Another order action is in progress."}
+        try:
+            return self._protect_locked(int(order_id), orders, known_terminal, expect)
+        except Exception as e:
+            log.exception("protect fill failed")
+            return {"ok": False, "order_id": order_id, "error": f"Protect fill failed: {e}"[:300]}
+        finally:
+            self._send_lock.release()
+
+    @staticmethod
+    def _exit_order(symbol: str, side: str, asset: str, n, stop: Decimal | None, trail: dict | None,
+                    target: Decimal | None, duration: str) -> dict:
+        """The one exit order Protect fill sends (the same shape _create_stop builds)."""
+        from .bracket import stop_leg
+        instr = {("EQUITY", True): "SELL", ("EQUITY", False): "BUY_TO_COVER",
+                 ("OPTION", True): "SELL_TO_CLOSE", ("OPTION", False): "BUY_TO_CLOSE"}[(asset, side == "LONG")]
+        leg = [{"instruction": instr, "quantity": n, "instrument": {"symbol": symbol, "assetType": asset}}]
+        tk = ticks_for(asset)
+        limit = None if target is None else {
+            "orderStrategyType": "SINGLE", "orderType": "LIMIT", "session": "NORMAL", "duration": duration,
+            "price": fmt(target, tk), "orderLegCollection": leg}
+        if trail is None and stop is None:
+            return limit
+        st = stop_leg(trail or stop, leg, duration=duration, ticks=tk)
+        return st if limit is None else {"orderStrategyType": "OCO", "childOrderStrategies": [limit, st]}
+
+    def _protect_locked(self, order_id: int, orders: list[dict], known_terminal: set[int],
+                        expect: dict | None = None) -> dict:
+        from .orders import _leaves, stuck_entries
+        client = self._ensure()
+        r = self._logged("order_details", lambda: client.order_details(self._hash, order_id))
+        if r.status_code != 200:
+            return {"ok": False, "order_id": order_id, "error": f"Could not read the entry (HTTP {r.status_code})."}
+        o = r.json()
+        sym = _symbol(o)
+        gate = self._spread_gate(_all_symbols(o), order_id=order_id, symbol=sym)
+        if gate:
+            return gate
+        # First: an open outcome on this symbol (an unclear protect included) stays until Resolve.
+        # Nothing below may log a row that would settle it.
+        blocked = self._blocked(sym, client)
+        if blocked:
+            return blocked
+
+        def refuse(why: str) -> dict:
+            # Its own kind: a refusal sent nothing, so it must never block the symbol or settle a block.
+            self.store.log_action("protect_refused", sym, order_id, "REJECTED", why)
+            return {"ok": False, "order_id": order_id, "symbol": sym, "error": f"{why} Nothing was sent."}
+
+        rows = stuck_entries([o])
+        if not rows:
+            if o.get("status") == "FILLED":
+                return {"ok": True, "order_id": order_id, "symbol": sym, "message":
+                        "The entry filled completely: Schwab has made its stop and targets live. Nothing was sent."}
+            return refuse("This entry is no longer partly filled with waiting exits.")
+        x = rows[0]
+        if not x["protectable"]:
+            return refuse(f"Not protected here: {x['why']}. Fix it in thinkorswim.")
+        if expect is not None and _protect_mismatch(x, expect):
+            return refuse("The entry changed since you confirmed (fills, stop or target): press Protect fill again.")
+        side, asset = x["side"], x["asset"]
+        unit_w, us = _units(asset)
+        held, _ = self._position(client, sym)
+        if abs(held) > 1e-9 and (held > 0) != (side == "LONG"):
+            return refuse(f"Schwab shows {sym} held the other way ({held:g}).")
+        if abs(held) > x["filled"] + 1e-9:
+            return refuse(f"You hold {abs(held):g} {sym}, more than this entry filled ({x['filled']:g}). "
+                          "New exits would make Schwab cancel the other shares' orders: set them in thinkorswim.")
+        fresh = self._fresh_orders(client, orders)
+        others = [p for p in pending_orders(fresh, terminal_ids(fresh) | known_terminal)
+                  if p.live and p.group_id != order_id and p.symbol == sym]
+        if others:
+            return refuse(f"{sym} has {len(others)} other working order(s); new exits would make Schwab cancel them.")
+        stop = None if x["stop"] is None else Decimal(str(x["stop"]))
+        trail = None if x["trail"] is None else {**x["trail"], "offset": Decimal(str(x["trail"]["offset"]))}
+        target = None if x["target"] is None else Decimal(str(x["target"]))
+        dur = x["duration"]
+
+        def count(v: float):
+            return int(v) if float(v).is_integer() else v
+
+        # Preview first: if Schwab would refuse the new exits, nothing is cancelled.
+        refused = self._preview_refusal(client, self._exit_order(sym, side, asset, count(x["filled"]), stop,
+                                                                 trail, target, dur))
+        if refused:
+            rejected, why = refused
+            return refuse(("Schwab's preview refused the new exits: " if rejected else
+                           "Schwab's preview did not confirm the new exits: ") + why.rstrip(".") + ".")
+
+        self.store.log_action("protect", sym, order_id, "SENDING",
+                              f"cancel the unfilled {x['remaining']:g} of {x['qty']:g}, then exits on {x['filled']:g}")
+        log.warning("PROTECT FILL %s cancel rest of %s (%g of %g filled)", sym, order_id, x["filled"], x["qty"])
+        unclear = ("The rest may still fill, and Schwab would then make the old stop and targets live. "
+                   "Check thinkorswim, then press Resolve.")
+        try:
+            c = self._logged("cancel_order", lambda: client.cancel_order(self._hash, order_id))
+            code = c.status_code
+        except Exception as e:
+            c, code = None, None
+            log.warning("protect cancel: no answer (%r)", e)
+        if code is not None and 400 <= code < 500:
+            # A real refusal (typical: the rest filled a moment before the cancel, so the exits went live).
+            self.store.log_action("protect", sym, order_id, "REJECTED", f"cancel HTTP {code} {c.text[:200]}")
+            return {"ok": False, "order_id": order_id, "symbol": sym,
+                    "error": f"Schwab refused the cancel (HTTP {code}). The rest may have filled: "
+                             "check the position and its exits. Nothing else was sent."}
+        # Accepted, no answer, or a server error: the cancel MAY have gone through. Only Schwab's own
+        # status decides. The bracket's waiting exits must be final too, or the new exits could double them.
+        status, final, kids_done = "UNCONFIRMED", {}, False
+        for _ in range(20):
+            time.sleep(0.25)
+            a = self._logged("order_details", lambda: client.order_details(self._hash, order_id))
+            if a.status_code != 200:
+                continue
+            final = a.json()
+            status = final.get("status", "UNCONFIRMED")
+            kids_done = all(k.get("status") in TERMINAL for k in _leaves(final))
+            if status == "FILLED" or (status in TERMINAL and kids_done):
+                break
+        if status == "FILLED":
+            self.store.log_action("protect", sym, order_id, "FINAL", "the rest filled before the cancel")
+            return {"ok": True, "order_id": order_id, "symbol": sym, "message":
+                    "The rest filled before the cancel: Schwab made the bracket's own stop and targets live. "
+                    "Nothing else was sent; check them on the position."}
+        if status != "CANCELED" or not kids_done:
+            what = (f"Schwab still shows {status}" if status != "CANCELED"
+                    else "the entry is cancelled but Schwab does not show its stop and targets cancelled")
+            self.store.log_action("protect", sym, order_id, "UNKNOWN", f"cancel not confirmed: {what}")
+            return {"ok": False, "order_id": order_id, "symbol": sym, "unresolved_close": True,
+                    "error": f"Cancel requested; {what}. No exits were sent. " + unclear}
+        try:
+            return self._protect_after_cancel(client, x, final, sym, order_id, side, asset, stop, trail, target, dur)
+        except Exception as e:
+            log.exception("protect fill after the cancel")
+            msg = (f"The unfilled rest of the {sym} entry WAS cancelled (with its waiting stop and targets), then "
+                   f"something failed ({type(e).__name__}): new exits may or may not be working. "
+                   "Check thinkorswim now, then press Resolve.")
+            self.store.log_action("protect", sym, order_id, "UNKNOWN", msg)
+            return {"ok": False, "order_id": order_id, "symbol": sym, "error": msg, "unresolved_close": True}
+
+    def _protect_after_cancel(self, client, x: dict, final: dict, sym: str, order_id: int, side: str, asset: str,
+                              stop, trail, target, dur) -> dict:
+        unit_w, us = _units(asset)
+        filled = float(final.get("filledQuantity") or 0)
+        # Schwab's position can lag the fills: wait for it before protecting, never more than is there.
+        now_qty, _ = self._position(client, sym)
+        for _ in range(10):
+            if abs(abs(now_qty) - filled) < 1e-9 or (abs(now_qty) > 1e-9 and (now_qty > 0) != (side == "LONG")):
+                break
+            if self.cooldown_left and self.cooldown_left() > 0:
+                break
+            time.sleep(0.5)
+            now_qty, _ = self._position(client, sym)
+        head = f"Cancelled the unfilled rest of the {sym} entry ({filled:g} of {x['qty']:g} filled)."
+        if abs(now_qty) < 1e-9 or (now_qty > 0) != (side == "LONG"):
+            gone = "no position" if abs(now_qty) < 1e-9 else f"{abs(now_qty):g} the other way"
+            msg = head + f" WARNING: Schwab now shows {gone}: no exits were sent. Check thinkorswim now, then press Resolve."
+            self.store.log_action("protect", sym, order_id, "UNKNOWN", msg)
+            return {"ok": False, "order_id": order_id, "symbol": sym, "error": msg, "unresolved_close": True}
+        protect = min(abs(now_qty), filled)
+        uncovered = filled - protect if protect < filled - 1e-9 else 0.0
+        if abs(abs(now_qty) - filled) > 1e-9:
+            head += f" CHECK: Schwab shows {abs(now_qty):g} {us}, the entry filled {filled:g}; protecting {protect:g}."
+        n = int(protect) if float(protect).is_integer() else protect
+        maybe = False                  # an exit answer that MAY have placed the order: blocks until Resolve
+        if trail or stop is not None:
+            res = self._create_stop(client, sym, side, protect, asset, stop, [], set(), target=target,
+                                    rebuild=True, trail=trail, duration=dur, exits_gone=True)
+            maybe = not res.get("ok") and "MAY" in str(res.get("error") or "")
+        else:
+            instr = {("EQUITY", True): "SELL", ("EQUITY", False): "BUY_TO_COVER",
+                     ("OPTION", True): "SELL_TO_CLOSE", ("OPTION", False): "BUY_TO_CLOSE"}[(asset, side == "LONG")]
+            try:
+                p = self._place_exit(client, sym, instr, asset, n, target, dur)
+                code = p.status_code
+            except Exception:
+                code = None
+            tgt_txt = fmt(target, ticks_for(asset))
+            if code in (200, 201):
+                first = f"Target {tgt_txt} on {protect:g} {unit_w}. "
+            elif code is None or code >= 500:
+                maybe = True
+                first = f"No clear answer to the target {tgt_txt} (HTTP {code}): it MAY be working. "
+            else:
+                first = f"Schwab refused the target (HTTP {code}). "
+            res = {"ok": False, "message": first + "There is NO STOP (the ticket had none): use Set stop."}
+        msg = head + " " + (res.get("message") or res.get("error") or "")
+        if x["dropped"]:
+            msg += (" Target " + ", ".join(fmt(Decimal(str(t)), ticks_for(asset)) for t in x["dropped"])
+                    + " was dropped (Schwab takes one exit OCO): use Partial for it.")
+        if uncovered:
+            msg += f" {uncovered:g} {unit_w} may have NO STOP: check thinkorswim, then press Resolve."
+        if not res.get("ok") and (trail or stop is not None):
+            msg += f" CHECK: the {protect:g} {unit_w} may have no stop. Use Move stop or thinkorswim."
+        if maybe:
+            msg += " Check thinkorswim, then press Resolve."
+        final_st = "UNKNOWN" if uncovered or maybe else "DONE" if res.get("ok") else "CHECK"
+        self.store.log_action("protect", sym, order_id, final_st, msg[:900])
+        good = bool(res.get("ok")) and not uncovered
+        return {"ok": good, "order_id": order_id, "symbol": sym, "message": msg,
+                "error": None if good else msg, "unresolved_close": bool(uncovered or maybe)}
+
     # ---- symbol-level actions: cancel all of a symbol's orders, close the position ----------
 
     @staticmethod
@@ -1005,9 +1297,16 @@ class Trader:
             visit(o, False)
         return targets, mixed
 
-    def _fresh_orders(self, client, snapshot: list[dict] | None = None) -> list[dict]:
+    def _fresh_orders(self, client, snapshot: list[dict] | None = None, symbol: str | None = None,
+                      missed: list | None = None, known: set[int] | None = None) -> list[dict]:
         """Today's orders read now (one call), merged over the poller's snapshot, which already
-        holds older working GTC orders from its 59-day sweep. Fresh data wins."""
+        holds older working GTC orders from its 59-day sweep. Fresh data wins. With a symbol, its older
+        unfinished stops and targets (GTC, from an earlier day) are read again too, one call each: the
+        poller's copy can be a minute old and still show a stop that was replaced or cancelled. One that
+        cannot be read raises, so nothing is sent on an old copy; a cancel passes `missed` instead and
+        gets those ids there (it still cancels what it can see)."""
+        if symbol:
+            self.touched[symbol] = time.monotonic()      # the poller reads this symbol's older orders again soon
         now = datetime.now(timezone.utc)
         et_midnight = datetime.now(ET).replace(hour=0, minute=0, second=0, microsecond=0)
         start = (et_midnight - timedelta(hours=6)).astimezone(timezone.utc)
@@ -1015,7 +1314,27 @@ class Trader:
         if r.status_code != 200:
             raise RuntimeError(f"could not read current orders (HTTP {r.status_code})")
         found = {o["orderId"]: o for o in snapshot or [] if o.get("orderId") is not None}
-        found.update({o["orderId"]: o for o in r.json() or []})
+        today = {o["orderId"]: o for o in r.json() or []}
+        older = [oid for oid, o in found.items() if oid not in today and _has_open(o, symbol, known=known, exits=True)] if symbol else []
+        found.update(today)
+        if len(older) > OLDER_MAX and missed is None:
+            raise Unread(f"{symbol} has {len(older)} older working orders, too many to check here: "
+                               "use thinkorswim. Nothing was sent")
+        for i, oid in enumerate(older):
+            node, why = None, "not asked"
+            if i < OLDER_MAX:
+                try:
+                    d = self._logged("order_details", lambda o=oid: client.order_details(self._hash, o))
+                    node, why = (d.json() if d.status_code == 200 else None), f"HTTP {d.status_code}"
+                except Exception as e:
+                    why = type(e).__name__
+            if isinstance(node, dict) and node.get("orderId") == oid:
+                found[oid] = node
+            elif missed is not None:
+                missed.append(oid)
+            else:
+                raise Unread(f"an older {symbol} order ({oid}) could not be read ({why}), so its stop or "
+                                   "target is not known. Nothing was sent; try again")
         return list(found.values())
 
     def _cancel_fast(self, client, symbol: str, orders: list[dict], known_terminal: set[int]) -> dict:
@@ -1038,8 +1357,11 @@ class Trader:
             for oid in sent:
                 node = fresh.get(oid) or self._find_in(fresh.values(), oid)
                 if node is None:   # older than today: ask for it directly
-                    r = self._logged("order_details", lambda o=oid: client.order_details(self._hash, o))
-                    node = r.json() if r.status_code == 200 else {}
+                    try:
+                        r = self._logged("order_details", lambda o=oid: client.order_details(self._hash, o))
+                        node = (r.json() if r.status_code == 200 else None) or {}
+                    except Exception:
+                        node = {}            # no answer: that cancel stays unconfirmed, the others still count
                 status[oid] = node.get("status", "UNCONFIRMED")
             if all(s in TERMINAL for s in status.values()):
                 break
@@ -1077,7 +1399,8 @@ class Trader:
             if gate:
                 return gate
             client = self._ensure()
-            res = self._cancel_fast(client, symbol, self._fresh_orders(client, orders), known_terminal)
+            missed: list = []
+            res = self._cancel_fast(client, symbol, self._fresh_orders(client, orders, symbol, missed, known_terminal), known_terminal)
             n = len(res["results"])
             parts = [f"No working {symbol} orders." if n == 0 else
                      f"{symbol}: {n - len(res['pending'])} of {n} orders cancelled."]
@@ -1086,7 +1409,10 @@ class Trader:
             if res["mixed"]:
                 parts.append(f"{len(res['mixed'])} order(s) also involve another contract (spread): "
                              "not cancelled, do it in thinkorswim.")
-            if n:
+            if missed:
+                res["ok"] = False
+                parts.append(f"{len(missed)} older order(s) could not be read: check thinkorswim.")
+            if n and not missed:
                 parts.append(f"The {symbol} position has no stop from these orders now.")
             res["message"] = " ".join(parts)
             if not res["ok"]:
@@ -1112,7 +1438,7 @@ class Trader:
         held, _ = self._position(client, symbol)
         if abs(held) < 1e-9:
             return None
-        fresh = self._fresh_orders(client, orders)
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
         working = [o for o in pending_orders(fresh, terminal_ids(fresh) | known_terminal)
                    if o.symbol == symbol and o.live]
         if not working:
@@ -1203,7 +1529,9 @@ class Trader:
         finally:
             self._send_lock.release()
 
-    SETTLED = {"FLAT", "RATE_LIMITED", "REJECTED", "RESOLVED_MANUALLY", "DONE", "CHECK", "FINAL"}
+    # RESTING: a "Keep working" partial limit, left working on purpose. Its outcome is not open, so it
+    # never needs Resolve; _resting_gate refuses every action but Close and Cancel orders while it works.
+    SETTLED = {"FLAT", "RATE_LIMITED", "REJECTED", "RESOLVED_MANUALLY", "DONE", "CHECK", "FINAL", "RESTING"}
 
     def _unresolved_close(self, symbol: str, client=None) -> dict | None:
         """The latest close or partial for this symbol, if its outcome is still open: SENDING /
@@ -1213,7 +1541,7 @@ class Trader:
         30 days, not just today: an unclear close before an overnight hold must still block."""
         start = datetime.now(timezone.utc) - timedelta(days=30)
         acts = [a for a in self.store.actions_since(start.isoformat())
-                if a["kind"] in ("close", "partial", "add") and a["symbol"] == symbol]
+                if a["kind"] in ("close", "partial", "add", "protect") and a["symbol"] == symbol]
         if not acts:
             return None
         last = acts[-1]
@@ -1234,7 +1562,38 @@ class Trader:
                 return None
         return last
 
-    def _blocked(self, symbol: str, client) -> dict | None:
+    def _resting_gate(self, symbol: str, client) -> dict | None:
+        """A "Keep working" partial limit still at Schwab: every other action on the symbol is refused
+        (Close and Cancel orders excepted). The app reads that lone closing LIMIT as a target, so a
+        rebuild, Set target, Set stop or another partial would treat it as one, and Schwab's handling
+        of a lone limit when another order enters is not documented: the exits could add up to more
+        than the position. Checked at Schwab each time; an unreadable answer refuses."""
+        start = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+        rows = [a for a in self.store.actions_since(start) if a["symbol"] == symbol and a["kind"] == "partial"]
+        rest = next((a for a in reversed(rows) if a["status"] == "RESTING" and a.get("order_id")), None)
+        if not rest:
+            return None
+        oid = rest["order_id"]
+        if any(a["order_id"] == oid and a["created"] > rest["created"] for a in rows):
+            return None                        # its final status was already seen
+        try:
+            d = self._logged("order_details", lambda: client.order_details(self._hash, oid))
+            st = d.json().get("status") if d.status_code == 200 else None
+        except Exception:
+            st = None
+        if st in TERMINAL:
+            self.store.log_action("partial", symbol, oid, st, "Keep working limit: final status at Schwab")
+            return None
+        return {"ok": False, "symbol": symbol,
+                "error": (f"A Keep working limit for {symbol} is still working at Schwab" if st else
+                          f"Could not read the Keep working limit for {symbol} at Schwab")
+                         + ". Nothing sent. Press Cancel orders first (or Close), then try again."}
+
+    def _blocked(self, symbol: str, client, resting: bool = True) -> dict | None:
+        if resting:
+            gate = self._resting_gate(symbol, client)
+            if gate:
+                return gate
         prior = self._unresolved_close(symbol, client)
         if not prior:
             return None
@@ -1326,18 +1685,22 @@ class Trader:
     def _close_locked(self, symbol: str, orders: list[dict], known_terminal: set[int],
                       confirm_leg: bool = False) -> dict:
         client = self._ensure()
-        blocked = self._blocked(symbol, client)
+        blocked = self._blocked(symbol, client, resting=False)   # Close takes a Keep working limit off too
         if blocked:
             return blocked
         positions = self._positions(client)
         qty, asset = self._position(client, symbol, positions)
         if abs(qty) < 1e-9:
             # Flat already: just make sure nothing is left working for the symbol.
-            res = self._cancel_fast(client, symbol, self._fresh_orders(client, orders), known_terminal)
+            missed: list = []
+            res = self._cancel_fast(client, symbol, self._fresh_orders(client, orders, symbol, missed, known_terminal),
+                                    known_terminal)
+            res["ok"] = res["ok"] and not missed
             self.store.log_action("close", symbol, None, "FLAT", f"nothing to close, {len(res['results'])} orders cancelled")
             return {"ok": res["ok"], "symbol": symbol, "message": f"{symbol} is already flat."
                     + (f" Cancelled {len(res['results'])} leftover order(s)." if res["results"] else ""),
-                    "error": None if res["ok"] else "Some leftover orders are still working: check thinkorswim."}
+                    "error": None if res["ok"] else "Some leftover orders are still working or could not be read: "
+                                                  "check thinkorswim."}
         instr = {("EQUITY", True): "SELL", ("EQUITY", False): "BUY_TO_COVER",
                  ("OPTION", True): "SELL_TO_CLOSE", ("OPTION", False): "BUY_TO_CLOSE"}.get((asset, qty > 0))
         if not instr:
@@ -1397,10 +1760,14 @@ class Trader:
         # it) is cancelled now, and a flipped position is reported loudly.
         notes = []
         try:
-            leftover = self._cancel_fast(client, symbol, self._fresh_orders(client, orders),
+            missed = []          # an older order that cannot be read never stops the clean-up of the others
+            leftover = self._cancel_fast(client, symbol, self._fresh_orders(client, orders, symbol, missed, known_terminal),
                                          known_terminal | ({oid} if oid else set()))
             if leftover["results"]:
                 notes.append(f"Cancelled {len(leftover['results'])} {symbol} order(s) Schwab had left working.")
+            if missed:
+                notes.append(f"Could not read {len(missed)} older {symbol} order(s): check thinkorswim for a stop or "
+                             "target still working.")
             if not leftover["ok"]:
                 notes.append("Some orders are still working: check thinkorswim.")
             after, _ = self._position(client, symbol)
@@ -1421,7 +1788,7 @@ class Trader:
     # ---- move stop (B/E or any price) ------------------------------------------------------
 
     def move_stop(self, symbol: str, new_stop, orders: list[dict], known_terminal: set[int],
-                  expect: dict | None = None) -> dict:
+                  expect: dict | None = None, tif=None) -> dict:
         """Change the stop price of every live stop protecting this position, keeping each one
         inside its OCO (Schwab replace = PUT on the stop order). Quantity and everything else stay
         the same. Afterwards: verify the new stop is working and each OCO's target still is."""
@@ -1434,7 +1801,7 @@ class Trader:
             gate = self._spread_gate([symbol], symbol=symbol)
             if gate:
                 return gate
-            return self._move_stop_locked(symbol, new_stop, orders, known_terminal, expect=expect)
+            return self._move_stop_locked(symbol, new_stop, orders, known_terminal, expect=expect, tif=tif)
         except Exception as e:
             log.exception("move stop failed")
             return {"ok": False, "symbol": symbol, "error": f"Move stop failed: {e}. Check thinkorswim."[:300]}
@@ -1448,7 +1815,8 @@ class Trader:
         return b["entry"] if b else position_avg
 
     def _move_stop_locked(self, symbol: str, new_stop, orders: list[dict], known_terminal: set[int],
-                          only: str | None = None, allowed: set[int] | None = None, expect: dict | None = None) -> dict:
+                          only: str | None = None, allowed: set[int] | None = None, expect: dict | None = None,
+                          tif=None) -> dict:
         """only = "LONG" | "SHORT": the automatic B/E move. Then nothing but an in-place replace of
         fixed stops on that side, each one inside the ticket's own order tree (allowed): no stop
         created, no trail rebuilt, and a stop that is already at or past the new price (checked on
@@ -1464,6 +1832,9 @@ class Trader:
         side = "LONG" if qty > 0 else "SHORT"
         if only and side != only:
             return {"ok": False, "symbol": symbol, "error": f"The position is {side} now, not {only}. Not moved."}
+        pick, bad = pick_tif(tif, asset)
+        if bad:
+            return {"ok": False, "symbol": symbol, "error": bad}
         q = self.quote(symbol, max_age=0)
         tk = self._ticks(symbol, asset, q)
         unit, us = _units(asset)
@@ -1482,7 +1853,7 @@ class Trader:
         if side == "SHORT" and ask and price <= ask:
             return {"ok": False, "symbol": symbol,
                     "error": f"Stop {f(price)} is at or below the ask {f(ask)}: it would trigger now. Not moved."}
-        fresh = self._fresh_orders(client, orders)
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
         terminal = terminal_ids(fresh) | known_terminal
         from .orders import pending_orders
         stops = [p for p in pending_orders(fresh, terminal)
@@ -1498,7 +1869,8 @@ class Trader:
         if only and any(p.order_id not in (allowed or set()) for p in stops):
             return {"ok": False, "symbol": symbol, "error": "A working stop is not from this ticket's order. Not moved."}
         if not stops:
-            return self._create_stop(client, symbol, side, qty, asset, price, fresh, terminal)
+            return self._create_stop(client, symbol, side, qty, asset, price, fresh, terminal,
+                                     duration=_exit_tif(pending_orders(fresh, terminal), symbol, side, pick))
         if any(p.order_type.startswith("TRAILING") for p in stops):
             # A trailing stop cannot be replaced by a fixed one in place: send one new OCO (fixed
             # stop + the kept target); Schwab drops the trailing exits as it enters.
@@ -1561,6 +1933,14 @@ class Trader:
         # Verify: each new stop working at the new price, and the OCO's target still working.
         time.sleep(0.6)
         after = self._fresh_orders(client)
+        # A stop inside a bracket or OCO of an earlier day (GTC) is not under today's orders: read its
+        # tree, first in the list, so the new stop is seen with the target it is linked to.
+        here = {o.get("orderId") for o in after}
+        for gid in {p.group_id for p in stops} - here:
+            d = self._logged("order_details", lambda o=gid: client.order_details(self._hash, o))
+            tree = d.json() if d.status_code == 200 else None
+            if isinstance(tree, dict) and tree.get("orderId") == gid:
+                after.insert(0, tree)
         live_stops = [p for p in pending_orders(after, terminal_ids(after))
                       if p.symbol == symbol and p.role == "STOP" and p.live and p.exits(side)]
         live_targets = [p for p in pending_orders(after, terminal_ids(after))
@@ -1618,6 +1998,10 @@ class Trader:
         try:
             if (self.store.auto_be(ticket_id) or {}).get("state") == "SKIPPED":
                 return {"ok": False, "state": "ENDED"}      # ended while it waited (an add): nothing to do
+            if any(r["symbol"] == symbol for r in self.store.rest_rebuilds("PENDING") + self.store.rest_rebuilds("SENDING")):
+                # A Keep working limit is working or its stop is about to come back: wait for that stop.
+                self.store.set_auto_be(ticket_id, "PENDING", "waiting for the Keep working limit", only_from="SENDING")
+                return {"ok": False, "state": "PENDING"}
             gate = self._spread_gate([symbol], symbol=symbol)
             if gate:
                 return done("SKIPPED", gate["error"])
@@ -1628,7 +2012,7 @@ class Trader:
             if asset == "OPTION":          # an option's B/E must sit on its own price grid
                 tk = self._ticks(symbol, asset)
                 be = _to_tick(Decimal(str(entry)), ROUND_CEILING if long else ROUND_FLOOR, tk)
-            fresh = self._fresh_orders(client, orders)
+            fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
             terminal = terminal_ids(fresh) | known_terminal
             # Only stops inside this ticket's own order tree (Schwab keeps a replaced stop there),
             # or in an exit OCO the companion itself rebuilt for it (new target, partial, set
@@ -1700,6 +2084,12 @@ class Trader:
             r = self._move_stop_locked(symbol, be, fresh, terminal, only=side, allowed=allowed)
             return done("DONE" if r["ok"] else "FAILED",
                         (r.get("message") or r.get("error") or "")[:900], ok=r["ok"])
+        except Unread as e:            # raised before anything is sent: wait and look again, a few times
+            n = self.be_unread[ticket_id] = self.be_unread.get(ticket_id, 0) + 1
+            if n >= BE_UNREAD_MAX:
+                return done("FAILED", f"{e}. Check thinkorswim."[:300])
+            self.store.set_auto_be(ticket_id, "PENDING", str(e)[:300], only_from="SENDING")
+            return {"ok": False, "state": "PENDING", "message": str(e)}
         except Exception as e:
             log.exception("auto B/E failed")
             return done("FAILED", f"{e}. Check thinkorswim."[:300])
@@ -1719,7 +2109,7 @@ class Trader:
         return None
 
     def set_trail(self, symbol: str, unit: str, value, basis: str, orders: list[dict], known_terminal: set[int],
-                  rbasis: dict | None, prior_trail_level=None) -> dict:
+                  rbasis: dict | None, prior_trail_level=None, tif=None) -> dict:
         """Replace the position's exits with one OCO: the kept target + a Schwab TRAILING_STOP for the
         whole size. A trail that starts looser than the current stop is allowed (the user's call,
         2026-10-25) and reported in the result."""
@@ -1732,14 +2122,15 @@ class Trader:
             gate = self._spread_gate([symbol], symbol=symbol)
             if gate:
                 return gate
-            return self._set_trail_locked(symbol, unit, value, basis, orders, known_terminal, rbasis, prior_trail_level)
+            return self._set_trail_locked(symbol, unit, value, basis, orders, known_terminal, rbasis, prior_trail_level, tif)
         except Exception as e:
             log.exception("trail failed")
             return {"ok": False, "symbol": symbol, "error": f"Trail failed: {e}. Check thinkorswim."[:300]}
         finally:
             self._send_lock.release()
 
-    def _set_trail_locked(self, symbol, unit, value, basis, orders, known_terminal, rbasis, prior_trail_level=None) -> dict:
+    def _set_trail_locked(self, symbol, unit, value, basis, orders, known_terminal, rbasis, prior_trail_level=None,
+                          tif=None) -> dict:
         from .bracket import trail_level, trail_spec
         from .orders import pending_orders
         client = self._ensure()
@@ -1751,6 +2142,9 @@ class Trader:
             return {"ok": False, "symbol": symbol, "error": f"No open {symbol} position."}
         if asset not in ("EQUITY", "OPTION"):
             return {"ok": False, "symbol": symbol, "error": f"Trailing stops are not available for a {asset} position here."}
+        pick, bad = pick_tif(tif, asset)
+        if bad:
+            return {"ok": False, "symbol": symbol, "error": bad}
         side = "LONG" if qty > 0 else "SHORT"
         q = self.quote(symbol, max_age=0)
         tk = self._ticks(symbol, asset, q)
@@ -1764,7 +2158,7 @@ class Trader:
         spec, err = trail_spec(unit, value, rps, basis, tk)
         if err:
             return {"ok": False, "symbol": symbol, "error": err}
-        fresh = self._fresh_orders(client, orders)
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
         pend = pending_orders(fresh, terminal_ids(fresh) | known_terminal)
         others = [p for p in pend if p.symbol == symbol and p.live and p.role not in ("STOP", "TARGET")]
         if others:
@@ -1786,7 +2180,7 @@ class Trader:
         # first and send nothing it would refuse (the working stop and target stay as they are).
         res = self._create_stop(client, symbol, side, abs(qty), asset, None, [], set(),
                                 target=Decimal(str(target)) if target is not None else None, rebuild=True, trail=spec,
-                                preview=asset == "OPTION", duration=_exit_tif(pend, symbol, side))
+                                preview=asset == "OPTION", duration=_exit_tif(pend, symbol, side, pick))
         if res.get("not_sent"):
             self.store.log_action("trail", symbol, None, "REJECTED", res["error"])
             return {"ok": False, "symbol": symbol, "error": res["error"]}
@@ -1899,10 +2293,11 @@ class Trader:
 
     def set_target(self, symbol: str, price, r_mult, orders: list[dict], known_terminal: set[int],
                    basis: dict | None, prior_trail_level=None, trail_choice: dict | None = None,
-                   trail_info: dict | None = None, expect: dict | None = None) -> dict:
+                   trail_info: dict | None = None, expect: dict | None = None, tif=None) -> dict:
         """Put one target on the whole position, at a price or at R x the frozen risk (entry fill
-        and original stop of the companion ticket). Sent as ONE new OCO with the current stop for
-        the full size; Schwab drops the old exits as it enters, so the stop is never removed first.
+        and original stop of the companion ticket). One fixed stop + one target in one OCO: the target is
+        replaced in place (issue 16). Otherwise sent as ONE new OCO with the current stop for the full size;
+        Schwab drops the old exits as it enters, so the stop is never removed first.
         With a trailing stop, the user chooses first: see _trail_restart_check."""
         symbol = symbol.upper().strip()
         if not market_open():
@@ -1914,7 +2309,7 @@ class Trader:
             if gate:
                 return gate
             return self._set_target_locked(symbol, price, r_mult, orders, known_terminal, basis, prior_trail_level,
-                                           trail_choice, trail_info, expect)
+                                           trail_choice, trail_info, expect, tif)
         except Exception as e:
             log.exception("set target failed")
             return {"ok": False, "symbol": symbol, "error": f"Set target failed: {e}. Check thinkorswim."[:300]}
@@ -1922,7 +2317,7 @@ class Trader:
             self._send_lock.release()
 
     def _set_target_locked(self, symbol, price, r_mult, orders, known_terminal, basis, prior_trail_level=None,
-                           trail_choice=None, trail_info=None, expect=None) -> dict:
+                           trail_choice=None, trail_info=None, expect=None, tif=None) -> dict:
         from decimal import ROUND_CEILING, ROUND_HALF_UP
         from .bracket import _to_tick
         from .orders import pending_orders
@@ -1963,7 +2358,10 @@ class Trader:
             return {"ok": False, "symbol": symbol,
                     "error": f"Target {f(target)} is at or through the market ({f(bid)} / {f(ask)}): "
                              "it would fill now. Use a partial or Close instead."}
-        fresh = self._fresh_orders(client, orders)
+        pick, bad = pick_tif(tif, asset)
+        if bad:
+            return {"ok": False, "symbol": symbol, "error": bad}
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
         pend = pending_orders(fresh, terminal_ids(fresh) | known_terminal)
         if expect is not None:
             # A target dragged on a chart: the fresh read must still show the position and the single
@@ -2005,12 +2403,20 @@ class Trader:
             instr = {("EQUITY", True): "SELL", ("EQUITY", False): "BUY_TO_COVER",
                      ("OPTION", True): "SELL_TO_CLOSE", ("OPTION", False): "BUY_TO_CLOSE"}.get((asset, side == "LONG"))
             self.store.log_action("set_target", symbol, None, "SENDING", f"target {label}, no stop")
-            r = self._place_exit(client, symbol, instr, asset, int(abs(qty)), target, _exit_tif(pend, symbol, side))
+            dur = _exit_tif(pend, symbol, side, pick)
+            r = self._place_exit(client, symbol, instr, asset, int(abs(qty)), target, dur)
             ok = r.status_code in (200, 201)
-            msg = (f"Target set at {label} for {abs(qty):g} {unit_w}. WARNING: there is no stop: use Stop to B/E "
+            msg = (f"Target set at {label} for {abs(qty):g} {unit_w}{' (GTC)' if _gtc(dur) else ''}. WARNING: there is no stop: use Stop to B/E "
                    "or Move stop." if ok else f"Schwab refused the target (HTTP {r.status_code}): {r.text[:150]}")
             self.store.log_action("set_target", symbol, None, "DONE" if ok else "REJECTED", msg)
             return {"ok": ok, "symbol": symbol, "message": msg, "error": None if ok else msg}
+        if fixed is None:
+            # One fixed stop + one target in the same OCO: change only the target, in place (issue 16:
+            # some accounts refuse a new OCO for shares the old exits still hold; Move stop already
+            # works this way). Anything else keeps the new-OCO path below.
+            inplace = self._replace_target(client, symbol, side, abs(qty), target, label, pend, fresh, tk, unit_w)
+            if inplace is not None:
+                return inplace
         self.store.log_action("set_target", symbol, None, "SENDING", f"target {label} + stop {stop}, {abs(qty):g} {us}")
         res = self._create_stop(client, symbol, side, abs(qty), asset, Decimal(str(stop)), [], set(),
                                 target=target, rebuild=True, duration=_exit_tif(pend, symbol, side))
@@ -2021,19 +2427,196 @@ class Trader:
         return {"ok": bool(res.get("ok")), "symbol": symbol, "target": f(target), "message": msg,
                 "error": None if res.get("ok") else msg}
 
+    # ---- keep the exits overnight: DAY stop / target re-sent as GTC ----------------------------
+
+    def set_exit_tif(self, symbol: str, tif, orders: list[dict], known_terminal: set[int],
+                     expect: dict | None = None) -> dict:
+        """Send the position's working stop and target again, at the same prices, as ONE exit that lasts the
+        chosen time (DAY or GTC; an OCO when there are both). Schwab drops the old exits as it enters. Stocks,
+        fixed stops only; with two targets the farthest one is kept (Simon, 2026-12-17) and the result says so."""
+        symbol = symbol.upper().strip()
+        if tif not in ("DAY", "GTC"):
+            return {"ok": False, "symbol": symbol, "error": "The exits must be Day or GTC. Nothing was sent."}
+        if not market_open():
+            return {"ok": False, "symbol": symbol, "error": regular_hours_text()}
+        if not self._send_lock.acquire(blocking=False):
+            return {"ok": False, "symbol": symbol, "error": "Another order action is in progress."}
+        try:
+            gate = self._spread_gate([symbol], symbol=symbol)
+            if gate:
+                return gate
+            return self._set_exit_tif_locked(symbol, tif, orders, known_terminal, expect)
+        except Exception as e:
+            log.exception("exit duration change failed")
+            return {"ok": False, "symbol": symbol, "error": f"Day / GTC change failed: {e}. Check thinkorswim."[:300]}
+        finally:
+            self._send_lock.release()
+
+    def _set_exit_tif_locked(self, symbol, tif, orders, known_terminal, expect) -> dict:
+        from .orders import pending_orders
+        client = self._ensure()
+        blocked = self._blocked(symbol, client)
+        if blocked:
+            return blocked
+        dur, name = ("GOOD_TILL_CANCEL", "GTC") if tif == "GTC" else ("DAY", "Day")
+
+        def no(why: str) -> dict:
+            return {"ok": False, "symbol": symbol, "error": why}
+        qty, asset = self._position(client, symbol)
+        if abs(qty) < 1e-9:
+            return no(f"No open {symbol} position.")
+        if asset != "EQUITY":
+            return no("Day / GTC exits are for stocks only here. Nothing was sent.")
+        side, size = "LONG" if qty > 0 else "SHORT", abs(qty)
+        long = side == "LONG"
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
+        pend = [p for p in pending_orders(fresh, terminal_ids(fresh) | known_terminal) if p.symbol == symbol and p.live]
+        mine = [p for p in pend if p.role in ("STOP", "TARGET") and p.exits(side)]
+        if len(mine) != len(pend):
+            return no(f"{symbol} has other working orders ({len(pend) - len(mine)}) that Schwab would cancel. "
+                      f"Change the exits to {name} in thinkorswim.")
+        if not mine:
+            return no(f"No working stop or target to change. Pick {name}, then use Set stop or Set target.")
+        if all(_gtc(p.duration) == (tif == "GTC") for p in mine):
+            return {"ok": True, "symbol": symbol, "message": f"The exits are already {name}. Nothing was sent.", "error": None}
+        stops, targets = [p for p in mine if p.role == "STOP"], [p for p in mine if p.role == "TARGET"]
+        if any(p.order_type.startswith("TRAILING") for p in stops):
+            return no(f"A trailing stop would restart from the current price. Change it to {name} in thinkorswim. "
+                      "Nothing was sent.")
+        if any(p.order_type != "STOP" or p.stop is None for p in stops) or any(p.price is None for p in targets):
+            return no(f"This kind of exit cannot be re-sent here. Change it to {name} in thinkorswim. Nothing was sent.")
+        if any(p.legs != 1 for p in mine) or any(
+                group and abs(sum(p.qty for p in group) - size) > 1e-9 for group in (stops, targets)):
+            return no("The stops or targets do not cover the whole position. Nothing was sent.")
+        for p in mine:          # anything the new order would not carry over: not simplified away
+            raw = self._find_in(fresh, p.order_id) or {}
+            if (raw.get("session") not in (None, "NORMAL") or raw.get("stopType") not in (None, "STANDARD")
+                    or raw.get("specialInstruction") or raw.get("stopPriceLinkBasis")):
+                return no("The stop or target has a setting this app does not copy (session, trigger or special "
+                          f"instruction). Change it to {name} in thinkorswim. Nothing was sent.")
+        if size != int(size):
+            return no(f"The position has a fraction of a share. Change its exits to {name} in thinkorswim. Nothing was sent.")
+        stop_px = {Decimal(str(p.stop)) for p in stops}
+        stop = (max(stop_px) if long else min(stop_px)) if stop_px else None          # never looser
+        tgt_all = sorted((Decimal(str(p.price)) for p in targets), reverse=long)       # farthest first
+        tgt_px = sorted(set(tgt_all), reverse=long)
+        target = tgt_px[0] if tgt_px else None
+        if expect is not None:          # what the page showed when the button was pressed
+            want = expect if isinstance(expect, dict) else {}
+            shown = sorted((d for d in (_dec(x) for x in want.get("targets") or []) if d is not None), reverse=long)
+            same = (_dec(want.get("qty")) == Decimal(str(size))
+                    and (_dec(want.get("stop")) if want.get("stop") is not None else None) == stop
+                    and shown == tgt_all)
+            if not same:
+                return no("The position, its stop or its target changed since the page showed them. Look again. "
+                          "Nothing was sent.")
+        q = self.quote(symbol, max_age=0)
+        tk = self._ticks(symbol, asset, q)
+        bid, ask = Decimal(str(q.get("bid") or 0)), Decimal(str(q.get("ask") or 0))
+        if not (bid > 0 and ask > 0):
+            return no(f"No {symbol} bid and ask to check the prices against. Nothing was sent.")
+        if stop is not None and (stop >= bid if long else stop <= ask):
+            return no(f"The stop {fmt(stop, tk)} is at the market now. Nothing was sent.")
+        if target is not None and (target <= ask if long else target >= bid):
+            return no(f"The target {fmt(target, tk)} is at the market now. Nothing was sent.")
+        what = " + ".join(x for x in (f"stop {fmt(stop, tk)}" if stop is not None else "",
+                                      f"target {fmt(target, tk)}" if target is not None else "") if x)
+        notes = []
+        if len(tgt_px) > 1:
+            notes.append(f"Target {', '.join(fmt(t, tk) for t in tgt_px[1:])} dropped: Schwab takes one exit OCO, "
+                         f"so the farthest target {fmt(target, tk)} now covers all {size:g} shares.")
+        if len(stop_px) > 1:
+            notes.append(f"The stops differed: the tighter one, {fmt(stop, tk)}, now covers all {size:g} shares.")
+        self.store.log_action("exit_tif", symbol, None, "SENDING", f"{what}, {size:g} sh, -> {name}")
+        if stop is None:
+            instr = "SELL" if long else "BUY_TO_COVER"
+            refused = self._preview_refusal(client, {
+                "orderStrategyType": "SINGLE", "orderType": "LIMIT", "session": "NORMAL", "duration": dur,
+                "price": fmt(target, tk), "orderLegCollection": [{"instruction": instr, "quantity": int(size),
+                                                                 "instrument": {"symbol": symbol, "assetType": asset}}]})
+            if refused:
+                self.store.log_action("exit_tif", symbol, None, "REJECTED", refused[1])
+                return no(f"Schwab's preview did not accept the {name} target ({refused[1]}). Nothing was sent.")
+            try:
+                r = self._place_exit(client, symbol, instr, asset, int(size), target, dur)
+            except Exception as e:
+                msg = f"No answer from Schwab: the {name} target MAY have been placed. Check thinkorswim."
+                self.store.log_action("exit_tif", symbol, None, "CHECK", repr(e))
+                return {"ok": False, "symbol": symbol, "message": msg, "error": msg}
+            ok = r.status_code in (200, 201)
+            msg = (f"The target {fmt(target, tk)} is {name} now. WARNING: there is no stop." if ok else
+                   f"Schwab answered HTTP {r.status_code}: the {name} target MAY have been placed. Check thinkorswim."
+                   if r.status_code >= 500 else
+                   f"Schwab refused the {name} target (HTTP {r.status_code}): {r.text[:150]}. The old target should "
+                   "still be working.")
+        else:
+            res = self._create_stop(client, symbol, side, size, asset, stop, [], set(), target=target, rebuild=True,
+                                    preview=True, duration=dur)
+            ok = bool(res.get("ok"))
+            msg = (res.get("message") if res.get("closed") else f"Exits are {name} now: {what} for {size:g} shares."
+                   + res.get("note", "") if ok else
+                   res.get("error") or res.get("message") or "Not confirmed: check thinkorswim.")
+        if ok:
+            warn = self._exit_tif_after(client, symbol, size, [p.order_id for p in mine])
+            if warn:
+                ok, msg = False, warn
+        if ok and notes:
+            msg += " " + " ".join(notes)
+        self.store.log_action("exit_tif", symbol, None, "DONE" if ok else "CHECK", msg)
+        return {"ok": ok, "symbol": symbol, "message": msg, "error": None if ok else msg}
+
+    def _exit_tif_after(self, client, symbol: str, size: float, old_ids: list) -> str | None:
+        """After a Day / GTC re-send: every old exit must be final (Schwab cancels them as the new order enters;
+        not proven for a GTC exit of an earlier day) and the position the size the new exit was made for.
+        Returns a warning, or None when both hold."""
+        live: list = []
+        unread: list = []
+        for _ in range(8):                      # about 2 s for Schwab to finish the cancels
+            live, unread = [], []
+            for oid in old_ids:
+                r = self._logged("order_details", lambda o=oid: client.order_details(self._hash, o))
+                if isinstance(r, _Throttled) or getattr(r, "status_code", 0) != 200:
+                    unread.append(oid)
+                elif (r.json() or {}).get("status") not in TERMINAL:
+                    live.append(oid)
+            if not live and not unread:
+                break
+            time.sleep(0.25)
+        if live:
+            return (f"WARNING: the new exit was sent but {len(live)} old exit order(s) of {symbol} are still working "
+                    f"({', '.join(map(str, live))}). The position may be covered twice: cancel the old ones in "
+                    "thinkorswim now.")
+        if unread:
+            return (f"The new exit was sent, but the old exit order(s) {', '.join(map(str, unread))} could not be "
+                    "read to confirm they are gone. Check thinkorswim.")
+        try:
+            qty, _ = self._position(client, symbol)
+        except Exception:
+            return "The new exit was sent, but the position could not be read again. Check thinkorswim."
+        if abs(abs(qty) - size) > 1e-9:
+            return (f"WARNING: {symbol} is now {abs(qty):g} shares, the new exit is for {size:g} (something filled "
+                    "meanwhile). Check the stop and target size in thinkorswim now.")
+        return None
+
     # ---- partials --------------------------------------------------------------------------
 
     def take_partial(self, symbol: str, pct: float | None, shares: float | None,
                      orders: list[dict], known_terminal: set[int], mode: str = "mid",
                      prior_trail_level=None, confirm_leg: bool = False, trail_choice: dict | None = None,
-                     trail_info: dict | None = None, offset=None, only_part: bool = False) -> dict:
+                     trail_info: dict | None = None, offset=None, only_part: bool = False,
+                     rest: bool = False) -> dict:
         """Sell (or cover) part of the position at market, then put the stop and target back on
         the shares that are left, at the same prices, as one OCO. With a trailing stop, the user chooses
         first how it comes back (_trail_restart_check).
 
         Schwab cancels the symbol's working orders when the partial enters (same as thinkorswim),
         so protection is rebuilt right after the fill: about a second without a stop on the
-        remaining shares instead of a manual re-entry. 100% (or all shares) is a Close."""
+        remaining shares instead of a manual re-entry. 100% (or all shares) is a Close.
+
+        rest (Simon, 2026-12-19, "Keep working" on the page, limit modes only): a limit that has not
+        filled after MID_WAIT_S stays working; nothing goes at market and nothing is rebuilt, so the
+        position has NO stop until it fills (the page says so before the click). With rest, 100% is
+        a limit for the whole position, not a Close."""
         symbol = symbol.upper().strip()
         if not market_open():
             return {"ok": False, "symbol": symbol, "error": regular_hours_text()}
@@ -2048,7 +2631,7 @@ class Trader:
                 return gate
             return self._partial_locked(symbol, pct, shares, orders, known_terminal,
                                         mode if mode in PART_MODES else "mid", prior_trail_level,
-                                        confirm_leg, trail_choice, trail_info, offset, only_part)
+                                        confirm_leg, trail_choice, trail_info, offset, only_part, rest)
         except Exception as e:
             log.exception("partial failed")
             return {"ok": False, "symbol": symbol,
@@ -2107,8 +2690,10 @@ class Trader:
             order["price"] = fmt(price, ticks_for(asset))
         return self._logged("place_order", lambda: client.place_order(self._hash, order))
 
+    WORKING_NOW = {"WORKING", "QUEUED", "ACCEPTED", "PENDING_ACTIVATION"}   # "Keep working": surely live
+
     def _send_partial(self, client, symbol: str, instr: str, asset: str, n: int, mode: str,
-                      kind: str = "partial", offset=None) -> dict:
+                      kind: str = "partial", offset=None, keep_working: bool = False) -> dict:
         """Mid / Ask / Bid: a limit at that price (the mid rounded one tick toward a fill), wait up
         to MID_WAIT_S, cancel what did not fill and send it at market (the shares left have no stop
         while it rests, so the wait stays short). Market: market at once.
@@ -2154,6 +2739,11 @@ class Trader:
             if price is None and off:
                 # An offset is a price the user chose: with no quote to add it to, do not fall back to market.
                 return {"error": f"No {mode} quote for the {where} price. Nothing was sent; your stop/target should still be working."}
+        if keep_working and price is None:
+            # "Keep working" means never at market: no limit price (a spread of one tick at the mid,
+            # or no quote side) refuses instead.
+            return {"error": f"No limit price at the {where} (the quote is too tight or one-sided). Nothing was "
+                             "sent; your stop/target should still be working. Pick Bid or Ask, or untick Keep working."}
         how = f"limit {fmt(price, tk)} at the {where}" if price else "market"
         uncertain_rest = False
         self.store.log_action(kind, symbol, None, "SENDING", f"{instr} {n} {how}")
@@ -2179,6 +2769,16 @@ class Trader:
         final = self._wait_fill(client, oid, self.MID_WAIT_S if price else 2.5) if oid else {}
         fills = self._fills(final)
         filled = sum(q for q, _ in fills)
+        rest_mode = keep_working
+        if (keep_working and price and oid and filled < n - 1e-9 and final.get("status") in self.WORKING_NOW
+                and float(final.get("filledQuantity") or 0) <= filled + 1e-9):
+            # "Keep working": Schwab says the limit is working and every fill it reports is listed.
+            # Leave it; nothing at market. (No status read, or fills not fully listed: the path
+            # below cancels it, never sends the rest at market, and the exits are rebuilt as usual.)
+            avg = sum(q * p for q, p in fills) / filled if filled else None
+            how += ", left working"
+            self.store.log_action(kind, symbol, oid, "RESTING", f"{instr} {filled:g}/{n} ({how})")
+            return {"filled": filled, "avg": avg, "how": how, "resting": True, "order_id": oid}
         if price and oid and filled < n - 1e-9 and final.get("status") not in TERMINAL:
             # Mid did not fill in time: cancel the rest, then send it at market.
             try:
@@ -2198,6 +2798,8 @@ class Trader:
             if final.get("status") == "REPLACED":
                 # Replaced elsewhere (thinkorswim): a successor may be working. Never send the rest.
                 uncertain_rest = True
+            elif rest_mode and final.get("status") in TERMINAL and rest > 0:
+                how += ", rest cancelled (Keep working: nothing at market)"
             elif final.get("status") in TERMINAL and rest > 0:
                 rest_ok = False
                 try:
@@ -2243,7 +2845,7 @@ class Trader:
     def _partial_locked(self, symbol: str, pct, shares, orders: list[dict], known_terminal: set[int],
                         mode: str = "mid", prior_trail_level=None, confirm_leg: bool = False,
                         trail_choice: dict | None = None, trail_info: dict | None = None, offset=None,
-                        only_part: bool = False) -> dict:
+                        only_part: bool = False, rest: bool = False) -> dict:
         from .orders import pending_orders
         client = self._ensure()
         blocked = self._blocked(symbol, client)
@@ -2263,11 +2865,15 @@ class Trader:
             n = int(size * float(pct or 0))
         if n < 1:
             return {"ok": False, "symbol": symbol, "error": f"{pct or shares} of {size:g} {unit_w} is less than 1 {one}."}
+        rest = bool(rest) and mode != "market"       # "Keep working" applies to limit modes only
+        whole = n >= size and rest                   # All as a working limit, not a market Close
+        if whole:
+            n = int(size) if float(size).is_integer() else size
         if n >= size and only_part:
             # A fixed-count button (the Pad): it must never become a market Close by itself.
             return {"ok": False, "symbol": symbol,
                     "error": f"{n:g} {unit_w} is the whole position ({size:g} held). Nothing sent. Use Close."}
-        if n >= size and (trail_choice or {}).get("choice"):
+        if n >= size and not whole and (trail_choice or {}).get("choice"):
             # The choice was made for a partial of a trailing position; it is now the whole position.
             return {"ok": False, "symbol": symbol,
                     "error": f"The position changed since you chose ({size:g} {unit_w} left): this would now close "
@@ -2278,18 +2884,18 @@ class Trader:
             off, err = price_offset(offset, asset)          # stocks only: said here, where the asset is known
             if err:
                 return {"ok": False, "symbol": symbol, "error": f"{err[0].upper()}{err[1:]}. Nothing was sent."}
-        if n >= size and off:
+        if n >= size and off and not whole:
             # All of it is a Close, and a Close goes at market: the price the user asked for would not apply.
             return {"ok": False, "symbol": symbol,
                     "error": f"{n:g} {unit_w} is the whole position, which closes at market: your {mode}{offset_txt(off)} "
                              "price would not apply. Nothing sent. Use Close, or send fewer."}
-        if n >= size:
+        if n >= size and not whole:
             return self._close_locked(symbol, orders, known_terminal, confirm_leg)
         instr = {("EQUITY", True): "SELL", ("EQUITY", False): "BUY_TO_COVER",
                  ("OPTION", True): "SELL_TO_CLOSE", ("OPTION", False): "BUY_TO_CLOSE"}.get((asset, side == "LONG"))
         if not instr:
             return {"ok": False, "symbol": symbol, "error": f"Cannot take a partial on a {asset} position here."}
-        fresh = self._fresh_orders(client, orders)
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
         if not confirm_leg:
             guard = self._guard_leg(symbol, qty, asset, positions, fresh, known_terminal)
             if guard:
@@ -2303,16 +2909,44 @@ class Trader:
                              "Take this partial in thinkorswim."}
         stop, target = self._exit_plan(pend, symbol, side, n)
         trail = self._trail_of(pend, symbol, side)
+        if rest and trail:
+            return {"ok": False, "symbol": symbol,
+                    "error": "Keep working is not for a trailing stop: the trail would be cancelled and not come back "
+                             "while the limit works. Nothing sent. Untick Keep working, or fix the stop first."}
         refusal, fixed = self._trail_restart_check(symbol, side, asset, trail, pend, trail_info, trail_choice)
         if refusal:
             return refusal
         if fixed is not None:            # the user chose to end the trail at the level it had reached
             trail, stop = None, float(fixed)
         tif = _exit_tif(pend, symbol, side)       # GTC exits come back GTC
-        sent = self._send_partial(client, symbol, instr, asset, n, mode, offset=offset)
+        old_stop = trail and "a trailing stop" or (fmt(Decimal(str(stop)), ticks_for(asset)) if stop is not None else None)
+        sent = self._send_partial(client, symbol, instr, asset, n, mode, offset=offset, keep_working=rest)
         if sent.get("error"):
             return {"ok": False, "symbol": symbol, "error": sent["error"], "unresolved_close": bool(sent.get("unresolved"))}
         filled, avg, how = sent["filled"], sent["avg"], sent["how"]
+        if sent.get("resting"):
+            done = f", {filled:g} filled so far" + (f" @ {avg:.2f}" if avg else "") if filled else ""
+            what = "all" if whole else f"{n:g}"
+            # Simon, 2026-12-21 (V: the limit filled and the rest stayed without a stop): when this limit
+            # FILLS, the poller puts the same stop (and target) back once on what is left. Ticking Keep
+            # working is the consent for that one send. A limit that ends any other way sends nothing.
+            again = not whole and stop is not None and sent.get("order_id")
+            if again:
+                tk = ticks_for(asset)
+                self.store.add_rest_rebuild(int(sent["order_id"]), symbol, side, n, size,
+                                            fmt(Decimal(str(stop)), tk),
+                                            fmt(Decimal(str(target)), tk) if target is not None else None, tif)
+            msg = (f"Limit to {'sell' if side == 'LONG' else 'buy back'} {what} {symbol} is working ({how}{done}). "
+                   "NO STOP while it works: Schwab cancelled the stop and target when it entered"
+                   + (f" (your stop was {old_stop})" if old_stop else "") + ". "
+                   + "While it works, only Close and Cancel orders are taken for " + symbol + "; "
+                   + (f"when it fills, the app puts stop {old_stop}"
+                      + (f" and target {fmt(Decimal(str(target)), ticks_for(asset))}" if target is not None else "")
+                      + " back on what is left, once (only while the app runs); " if again else
+                      "" if whole else "after it fills, set the stop on what is left (there was none to put back); ")
+                   + "if it is cancelled or expires, nothing is put back. Cancel orders takes it off.")
+            return {"ok": True, "warn": True, "symbol": symbol, "filled": filled, "avg": avg,
+                    "resting": True, "message": msg}
         head = (f"Took {filled:g} of {size:g} {symbol}" + (f" @ {avg:.2f}" if avg else "") + f" ({how})."
                 if filled else f"Partial sent ({how}), not filled yet.")
         # Rebuild protection on what is left, at the same levels. Schwab's position can lag the
@@ -2401,6 +3035,130 @@ class Trader:
                 "message": msg, "error": None if res.get("ok") and filled >= n - 1e-9 else msg,
                 "unresolved_close": bool(sent.get("unresolved"))}
 
+    REST_TRIES = 8     # polls a rest rebuild may wait for Schwab's position or fills to catch up, or for a read
+
+    def rest_rebuild(self, order_id: int, orders: list[dict], known_terminal: set[int]) -> dict:
+        """Put the stop (and target) back once after a "Keep working" partial limit FILLED (Simon,
+        2026-12-21). The poller claims the row (PENDING -> SENDING) before calling, so it never runs
+        twice. Nothing sent yet and something not readable or not caught up (lock held, Schwab not
+        FILLED yet, fills or position lagging, a read error) goes back to PENDING, at most REST_TRIES
+        times, then CHECK; every outcome after a send is final, never retried. Sends nothing when:
+        the limit ended any other way, the position is flat, flipped or larger than before, the
+        symbol is blocked, any order is working on it (the user may have set a stop already), or the
+        stop is now at or through the market (bid / ask or last)."""
+        row = self.store.rest_rebuild(order_id)
+        if not row:
+            return {"ok": False, "state": "MISSING"}
+        symbol, side, n = row["symbol"], row["side"], float(row["n"])
+        long = side == "LONG"
+        nostop = f" {symbol} has NO STOP: set one."
+
+        def done(state: str, text: str, ok: bool = False) -> dict:
+            self.rest_tries.pop(order_id, None)
+            self.store.set_rest_rebuild(order_id, state, text)
+            self.store.log_action("rest_rebuild", symbol, order_id, state, text)
+            if state != "DONE":
+                log.warning("REST REBUILD %s %s: %s", symbol, state, text)
+            return {"ok": ok, "state": state, "message": text}
+
+        def later(why: str, counted: bool = True) -> dict:
+            if counted:
+                k = self.rest_tries[order_id] = self.rest_tries.get(order_id, 0) + 1
+                if k >= self.REST_TRIES:
+                    return done("CHECK", f"Could not put the stop back on {symbol} ({why}). Nothing was sent." + nostop)
+            self.store.set_rest_rebuild(order_id, "PENDING", why, only_from="SENDING")
+            return {"ok": False, "state": "PENDING"}
+
+        if not market_open():
+            return later("market closed", counted=False)
+        if not self._send_lock.acquire(timeout=10):
+            return later("another order action was running", counted=False)
+        sending = False
+        try:
+            gate = self._spread_gate([symbol], symbol=symbol)
+            if gate:
+                return done("SKIPPED", gate["error"] + nostop)
+            client = self._ensure()
+            try:
+                d = self._logged("order_details", lambda: client.order_details(self._hash, order_id))
+                final = d.json() if getattr(d, "status_code", None) == 200 else {}
+            except Exception:
+                final = {}
+            st = final.get("status")
+            if st == "REPLACED":
+                return done("CHECK", f"The Keep working limit on {symbol} was changed outside the app: its stop will NOT "
+                                     "come back by itself." + nostop)
+            if st != "FILLED":
+                if st in TERMINAL:
+                    return done("SKIPPED", f"The Keep working limit on {symbol} ended {st}: no stop was put back." + nostop)
+                return later(f"Schwab status {st or 'not read'}")
+            legs = sum(q for q, _ in self._fills(final))
+            reported = float(final.get("filledQuantity") or 0)
+            if abs(reported - n) > 1e-9 or legs > n + 1e-9:
+                return done("CHECK", f"The Keep working limit on {symbol} reads FILLED {reported:g} of {n:g}: no stop "
+                                     "was put back." + nostop)
+            if legs < n - 1e-9:
+                return later("Schwab has not listed every fill yet")
+            self.store.log_action("partial", symbol, order_id, "FILLED", "Keep working limit filled")
+            before = float(row["size_before"])
+            expected = before - n
+            qty, asset = self._position(client, symbol)
+            for _ in range(6):        # Schwab's position can lag the fill (as after any partial)
+                if (qty > 0) != long or abs(qty) <= expected + 1e-9 or abs(qty) > before + 1e-9:
+                    break
+                if self.cooldown_left and self.cooldown_left() > 0:
+                    break
+                time.sleep(0.4)
+                qty, asset = self._position(client, symbol)
+            unit_w, _ = _units(asset)
+            if abs(qty) < 1e-9:
+                return done("SKIPPED", f"{symbol} is flat: nothing to protect.")
+            if (qty > 0) != long:
+                return done("CHECK", f"{symbol} is now {'LONG' if qty > 0 else 'SHORT'} {abs(qty):g}: no stop was put "
+                                     "back. Check thinkorswim now.")
+            if abs(qty) > before + 1e-9 or expected < 1e-9:
+                return done("CHECK", f"{symbol} shows {abs(qty):g} {unit_w}, more than before the limit ({before:g}): "
+                                     "no stop was put back (the position changed)." + nostop)
+            if abs(qty) > expected + 1e-9:
+                return later(f"Schwab still shows {abs(qty):g} {unit_w}, expected {expected:g}")
+            blocked = self._blocked(symbol, client)
+            if blocked:
+                return done("SKIPPED", blocked["error"] + " No stop was put back.")
+            from .orders import pending_orders
+            fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
+            working = [p for p in pending_orders(fresh, terminal_ids(fresh) | known_terminal)
+                       if p.symbol == symbol and p.live]
+            if working:
+                return done("SKIPPED", f"{symbol} already has {len(working)} working order(s) (set by hand?): nothing "
+                                       "was sent. Check that it has a stop.")
+            stop = Decimal(row["stop"])
+            q = self.quote(symbol, max_age=0)
+            bid, ask = Decimal(str(q.get("bid") or 0)), Decimal(str(q.get("ask") or 0))
+            last = Decimal(str(q.get("last") or 0))
+            if q.get("realtime") is False or bid <= 0 or ask <= 0:
+                return later("no real-time quote")
+            if (long and (stop >= bid or (last > 0 and stop >= last))) or \
+                    (not long and (stop <= ask or (last > 0 and stop <= last))):
+                return done("SKIPPED", f"Stop {row['stop']} is now at or through the market ({bid} x {ask}, last "
+                                       f"{last}): it was not put back." + nostop.replace(": set one.", ": set one or close."))
+            left = abs(qty)
+            sending = True
+            res = self._create_stop(client, symbol, side, left, asset, stop, [], set(),
+                                    target=Decimal(row["target"]) if row["target"] else None, rebuild=True,
+                                    duration=row["tif"] or "DAY", exits_gone=True)
+            text = "Keep working limit filled: " + (res.get("message") or res.get("error") or "")
+            if res.get("ok"):
+                return done("DONE", text, ok=True)
+            return done("CHECK", text + f" CHECK: the {left:g} {unit_w} left may have no stop.")
+        except Exception as e:
+            log.exception("rest rebuild failed")
+            if not sending:
+                return later(f"read failed: {type(e).__name__}")
+            return done("CHECK", f"Putting the stop back on {symbol} failed ({type(e).__name__}): it MAY have been "
+                                 "sent. Check thinkorswim.")
+        finally:
+            self._send_lock.release()
+
     # ---- add shares ------------------------------------------------------------------------
 
     def add_shares(self, symbol: str, shares, mode: str, stop_mode: str, orders: list[dict],
@@ -2474,7 +3232,7 @@ class Trader:
             old_avg = 0.0
         if old_avg <= 0:
             return {"ok": False, "symbol": symbol, "error": "Schwab did not report the position's average price. Nothing sent."}
-        fresh = self._fresh_orders(client, orders)
+        fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
         terminal = terminal_ids(fresh) | known_terminal
         pend = pending_orders(fresh, terminal)
         others = [p for p in pend if p.symbol == symbol and p.live and p.role not in ("STOP", "TARGET")]
@@ -2752,7 +3510,8 @@ class Trader:
         ok = covered >= size - 1e-9 and tgt_ok
         msg = ((f"Trailing stop ({_trail_txt(trail)}) working" if trail else f"Stop created at {fmt(price, tk)}")
                + f" for {covered:g} of {size:g} {unit_w}"
-               + (", linked with the target in one OCO." if targets and tgt_ok else ".")
+               + (", linked with the target in one OCO" if targets and tgt_ok else "")
+               + (", GTC." if _gtc(duration) else ".")
                + ("" if tgt_ok else " WARNING: the target is not working now: check thinkorswim.")
                + ("" if covered >= size - 1e-9 else " Not confirmed yet: check thinkorswim."))
         # A target at or through the market fills as it enters: the new OCO is then already done
@@ -2780,10 +3539,156 @@ class Trader:
         elif linked:
             note = " Auto B/E stays on this stop."
             msg += note
+        if not ok and not tgt_fill and new_id is not None:
+            says = self._schwab_says(client, after, new_id)
+            msg += says
+            if says and "REJECTED" in says and not exits_gone:
+                msg += " The old stop and target may still be working."
         self.store.log_action("create_stop", symbol, None, "DONE" if ok else "CHECK", msg)
         return {"ok": ok, "symbol": symbol, "stop": fmt(price, tk) if price is not None else None, "created": True,
                 "trail": bool(trail), "message": msg, "note": note, "closed": closed,
                 "error": None if ok else msg}
+
+    def _replace_target(self, client, symbol: str, side: str, size: float, target: Decimal, label: str,
+                        pend: list, fresh: list[dict], tk, unit_w: str) -> dict | None:
+        """Move the working target to `target` with Schwab's replace, leaving the stop and the OCO as
+        they are. None when the exits are not exactly one fixed stop and one limit target, each for
+        the whole position and linked in one OCO (the caller then sends a new OCO)."""
+        mine = [p for p in pend if p.symbol == symbol and p.live and p.exits(side) and p.role in ("STOP", "TARGET")]
+        stops = [p for p in mine if p.role == "STOP"]
+        tgts = [p for p in mine if p.role == "TARGET"]
+        if len(stops) != 1 or len(tgts) != 1:
+            return None
+        st, tg = stops[0], tgts[0]
+        if (st.order_type != "STOP" or st.stop is None or tg.order_type != "LIMIT" or tg.price is None
+                or st.legs != 1 or tg.legs != 1 or st.oco_id is None or st.oco_id != tg.oco_id
+                or abs(st.qty - size) > 1e-9 or abs(tg.qty - size) > 1e-9
+                or _gtc(st.duration) != _gtc(tg.duration)):      # mixed Day / GTC: the rebuild makes them one
+            return None
+        f = lambda v: fmt(v, tk)
+        r = self._logged("order_details", lambda: client.order_details(self._hash, tg.order_id))
+        cur = r.json() if getattr(r, "status_code", 0) == 200 else {}
+        if not isinstance(cur, dict) or cur.get("status") not in LIVE or cur.get("orderType") != "LIMIT":
+            return None
+        raw = self._find_in(fresh, tg.order_id) or cur
+        if (cur.get("session") not in (None, "NORMAL") or cur.get("specialInstruction")
+                or raw.get("specialInstruction")):
+            return None                     # a session or instruction the replace would not carry: new OCO instead
+        legs = cur.get("orderLegCollection") or []
+        if len(legs) != 1 or abs(float(legs[0].get("quantity") or 0) - size) > 1e-9:
+            return None
+        if float(cur.get("filledQuantity") or 0) > 0 or (
+                cur.get("remainingQuantity") is not None and abs(float(cur["remainingQuantity"]) - size) > 1e-9):
+            # Partly filled since the position was read: a replace would sell the full size again.
+            msg = (f"The target is partly filled ({float(cur.get('filledQuantity') or 0):g} {unit_w}). "
+                   "Nothing was sent: check the position and set the target again.")
+            return {"ok": False, "symbol": symbol, "message": msg, "error": msg}
+        if _dec(cur.get("price")) == target:
+            msg = f"The target is already {f(target)}. Nothing was sent."
+            return {"ok": True, "symbol": symbol, "target": f(target), "message": msg, "error": None}
+        l0 = legs[0]
+        qn = float(l0.get("quantity"))
+        body = {"orderStrategyType": "SINGLE", "orderType": "LIMIT", "session": cur.get("session", "NORMAL"),
+                "duration": cur.get("duration", "DAY"), "price": f(target),
+                "orderLegCollection": [{"instruction": l0.get("instruction"),
+                                        "quantity": int(qn) if qn.is_integer() else qn,
+                                        "instrument": {"symbol": (l0.get("instrument") or {}).get("symbol"),
+                                                       "assetType": (l0.get("instrument") or {}).get("assetType", "EQUITY")}}]}
+        was = _dec(cur.get("price"))
+        self.store.log_action("set_target", symbol, tg.order_id, "SENDING",
+                              f"replace target {f(was) if was is not None else '?'} -> {label}, stop {f(st.stop)} kept")
+        log.warning("REPLACE TARGET %s %s -> %s", symbol, f(was) if was is not None else "?", f(target))
+        try:
+            rr = self._logged("replace_order", lambda: client.replace_order(self._hash, tg.order_id, body))
+        except Exception as e:
+            msg = "No answer from Schwab: the target MAY have been changed. Check thinkorswim."
+            self.store.log_action("set_target", symbol, tg.order_id, "UNKNOWN", f"{msg} {e!r}"[:900])
+            return {"ok": False, "symbol": symbol, "message": msg, "error": msg}
+        if rr.status_code >= 500:
+            msg = (f"Schwab answered HTTP {rr.status_code}: the target MAY have been changed. "
+                   "Check thinkorswim before setting it again.")
+            self.store.log_action("set_target", symbol, tg.order_id, "UNKNOWN", msg)
+            return {"ok": False, "symbol": symbol, "message": msg, "error": msg}
+        if rr.status_code not in (200, 201):
+            msg = (f"Schwab refused the new target (HTTP {rr.status_code}): {rr.text[:150]}. "
+                   f"Your stop {f(st.stop)} and target {f(was) if was is not None else ''} should still be working.")
+            self.store.log_action("set_target", symbol, tg.order_id, "REJECTED", msg[:900])
+            return {"ok": False, "symbol": symbol, "message": msg, "error": msg}
+        tail = rr.headers.get("Location", "").rstrip("/").split("/")[-1]
+        new_id = int(tail) if tail.isdigit() else None
+        time.sleep(0.6)
+        try:
+            after = self._fresh_orders(client)
+        except Exception as e:
+            msg = (f"Schwab accepted the new target ({label}), but the orders could not be read to confirm it: "
+                   "check thinkorswim.")
+            self.store.log_action("set_target", symbol, new_id or tg.order_id, "CHECK", f"{msg} {e!r}"[:900])
+            return {"ok": False, "symbol": symbol, "message": msg, "error": msg}
+        here = {o.get("orderId") for o in after}
+        if st.group_id not in here:         # an OCO of an earlier day (GTC): read its tree
+            d = self._logged("order_details", lambda: client.order_details(self._hash, st.group_id))
+            tree = d.json() if getattr(d, "status_code", 0) == 200 else None
+            if isinstance(tree, dict) and tree.get("orderId") == st.group_id:
+                after.insert(0, tree)
+        now = [p for p in pending_orders(after, terminal_ids(after)) if p.symbol == symbol and p.live and p.exits(side)]
+        new_t = [p for p in now if p.role == "TARGET" and p.price is not None
+                 and abs(Decimal(str(p.price)) - target) < Decimal("0.00001")
+                 and (new_id is None or p.order_id == new_id)]
+        stop_now = [p for p in now if p.role == "STOP" and p.order_id == st.order_id]
+        linked = bool(new_t) and bool(stop_now) and all(p.oco_id is not None and p.oco_id == stop_now[0].oco_id
+                                                        for p in new_t)
+        covered = sum(p.qty for p in new_t)
+        ok = covered >= size - 1e-9 and linked
+        done = self._find_in(after, new_id) if new_id is not None and not ok else None
+        if ok:
+            msg = f"Target moved to {label} for {covered:g} {unit_w}. Stop {f(st.stop)} unchanged; OCO kept."
+        elif isinstance(done, dict) and done.get("status") == "FILLED":
+            # A target at or through the market fills as it is replaced; the OCO then cancels the stop.
+            try:
+                left, _ = self._position(client, symbol)
+            except Exception:
+                left = None
+            if left is not None and abs(left) < 1e-9:
+                ok, msg = True, f"The target {f(target)} filled as it entered: position closed."
+            else:
+                msg = (f"The target {f(target)} filled as it entered"
+                       + (f", but {abs(left):g} {unit_w} are still open" if left is not None
+                          else ", and the position could not be read") + ": check their stop in thinkorswim.")
+        else:
+            says = self._schwab_says(client, after, new_id) if new_id is not None else ""
+            old = self._find_in(after, tg.order_id)
+            old_st = old.get("status") if isinstance(old, dict) else None
+            gone = (f" The old target {f(was) if was is not None else ''} is {old_st}: the position may have NO target now."
+                    if old_st in TERMINAL else "")
+            msg = (f"Target replace sent ({label}), but it is not confirmed working"
+                   + ("" if stop_now else " and the stop is not seen working") + "." + says + gone
+                   + " Check thinkorswim.")
+        self.store.log_action("set_target", symbol, new_id or tg.order_id, "DONE" if ok else "CHECK", msg[:900])
+        return {"ok": ok, "symbol": symbol, "target": f(target), "message": msg, "error": None if ok else msg}
+
+    def _schwab_says(self, client, orders: list[dict], oid: int) -> str:
+        """Schwab's own status (and reason) for an order just sent that is not seen working, as one
+        sentence, or "" when it cannot be read."""
+        tree = self._find_in(orders, oid)
+        if tree is None:
+            try:
+                r = self._logged("order_details", lambda: client.order_details(self._hash, oid))
+                tree = r.json() if getattr(r, "status_code", 0) == 200 else None
+            except Exception:
+                tree = None
+        if not isinstance(tree, dict):
+            return ""
+        nodes, todo = [], [tree]
+        while todo:
+            n = todo.pop(0)
+            if isinstance(n, dict):
+                nodes.append(n)
+                todo.extend(n.get("childOrderStrategies") or [])
+        bad = [n for n in nodes if n.get("status") in ("REJECTED", "CANCELED", "EXPIRED")]
+        if not bad:                     # still pending or working: nothing to explain
+            return ""
+        st, why = bad[0].get("status"), bad[0].get("statusDescription")
+        return f" Schwab shows the new order as {st}" + (f": {str(why)[:160]}" if why else "") + "."
 
     def _filled_target(self, orders: list[dict], oco_id: int) -> tuple[float, float | None] | None:
         """(filled quantity, average price) of the LIMIT target inside the OCO just sent, or None."""
@@ -3008,7 +3913,7 @@ class Trader:
         return out
 
     def brackets(self, orders_today: list[dict], pend: list[PendingOrder],
-                 positions: dict[str, float], orders_fresh: bool) -> list[dict]:
+                 positions: dict[str, float], orders_fresh: bool, unread: set[str] = frozenset()) -> list[dict]:
         """Today's entries: every companion ticket, plus every other opening order of the day (the
         companion's Add shares, thinkorswim, Schwab's site or app), newest first. The latest filled
         entry per symbol shows live protection, measured on the whole position with every live stop
@@ -3055,8 +3960,8 @@ class Trader:
                     row["protection"] = "WAITING_FILL" if tree.get("status") in LIVE else "NOT_FILLED"
                 elif not latest:
                     row["protection"] = "EARLIER"
-                elif not orders_fresh:
-                    row["protection"] = "UNKNOWN"   # stale data proves neither open nor closed
+                elif not orders_fresh or t["symbol"] in unread:
+                    row["protection"] = "UNKNOWN"   # stale or unread orders prove neither open nor closed
                 elif exposure <= 0:
                     row["protection"] = "CLOSED"
                 else:
@@ -3161,7 +4066,7 @@ class Trader:
             start = datetime.now(timezone.utc) - timedelta(days=30)
             last = {}
             for a in self.store.actions_since(start.isoformat()):
-                if a["kind"] in ("close", "partial", "add"):
+                if a["kind"] in ("close", "partial", "add", "protect"):
                     last[a["symbol"]] = a["status"]
             return sorted(s for s, st in last.items() if st not in TERMINAL and st not in self.SETTLED)
         except Exception:

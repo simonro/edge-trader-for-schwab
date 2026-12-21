@@ -634,7 +634,10 @@ class Journal:
         build has no spreads ledger."""
         try:
             spreads = self._rows("select s.spread_id, s.kind, s.entry_order_id, s.close_order_id, s.target_order_id, "
-                                 "t.width from spreads s left join spread_tickets t on t.spread_id = s.spread_id")
+                                 "t.width from spreads s left join spread_tickets t on t.spread_id = s.spread_id "
+                                 # An entry taken over again after Resolve is in two records: the last one read
+                                 # wins, so the one still managed (or closed here), else the newest.
+                                 "order by s.state != 'RESOLVED', s.rowid")
             fills = self._rows("select spread_id, order_id from spread_fills")
         except sqlite3.OperationalError:
             return {}
@@ -645,7 +648,8 @@ class Journal:
             for o in (r["entry_order_id"], r["close_order_id"], r["target_order_id"]):
                 if o:
                     out[int(o)] = info[r["spread_id"]]
-        for r in fills:
+        rank = {sid: i for i, sid in enumerate(info)}
+        for r in sorted(fills, key=lambda r: rank.get(r["spread_id"], -1)):
             if r["order_id"] and r["spread_id"] in info:
                 out[int(r["order_id"])] = info[r["spread_id"]]
         for o, sp in out.items():

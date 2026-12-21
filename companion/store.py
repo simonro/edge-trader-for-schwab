@@ -50,6 +50,9 @@ create table if not exists auto_be (
     ticket_id text primary key, symbol text, state text, created text, updated text, detail text);
 create table if not exists auto_be_orders (
     ticket_id text, order_id integer, created text, primary key (ticket_id, order_id));
+create table if not exists rest_rebuild (
+    order_id integer primary key, symbol text, side text, n real, size_before real, stop text, target text,
+    tif text, state text, created text, updated text, detail text);
 create table if not exists companion_stops (symbol text, stop text, order_id integer, created text);
 create table if not exists ticket_r_stop (ticket_id text primary key, stop text, created text);
 create table if not exists r_resets (symbol text, side text, opened text, entry real, stop real, created text);
@@ -113,6 +116,13 @@ class Store:
             for o in orders:
                 self._upsert("orders", "order_versions", "order_id", o["orderId"],
                              {"entered": o.get("enteredTime"), "status": o.get("status")}, o)
+
+    def gtc_orders(self, since: str) -> list[dict]:
+        """The last saved copy of every order entered since `since` that has a GTC part."""
+        with self._lock:
+            rows = self._con.execute("select payload from orders where entered>=? and payload like '%GOOD_TILL_CANCEL%'",
+                                     (since,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
 
     def save_positions(self, account: dict) -> None:
         h = _hash(account)
@@ -191,6 +201,34 @@ class Store:
         with self._lock, self._con:
             self._con.execute("insert or replace into settings values (?,?)", (key, value))
 
+    def check_or_bind_account(self, account_hash: str, account_number: str = "") -> str | None:
+        """Bind this DB to one Schwab account; return an error string if it already belongs to another."""
+        mismatch = (
+            "account mismatch: data/companion.db belongs to a different Schwab account "
+            "(back up or delete data/companion.db to switch accounts)"
+        )
+        with self._lock, self._con:
+            row = self._con.execute("select value from settings where key='account_hash'").fetchone()
+            if row:
+                return None if row[0] == account_hash else mismatch
+            # Upgrade safety: inspect prior snapshots or history before binding an existing DB.
+            snap = self._con.execute("select payload from position_snapshots order by rowid desc limit 1").fetchone()
+            if snap:
+                try:
+                    acct = json.loads(snap[0]).get("securitiesAccount") or {}
+                    prev_num = str(acct.get("accountNumber") or "").replace("-", "").strip()
+                except ValueError:
+                    prev_num = ""
+                cur_num = (account_number or "").replace("-", "").strip()
+                if prev_num and (not cur_num or prev_num != cur_num):
+                    return mismatch
+            else:
+                for tbl in ("transactions", "orders", "tickets"):
+                    if self._con.execute(f"select 1 from {tbl} limit 1").fetchone():
+                        return mismatch
+            self._con.execute("insert or replace into settings values ('account_hash', ?)", (account_hash,))
+            return None
+
     def insert_ticket(self, t: dict) -> bool:
         """Persist intent BEFORE sending. False if this ticket id was already used."""
         ts = now_iso()
@@ -243,6 +281,44 @@ class Store:
             cols = [c[0] for c in cur.description]
             row = cur.fetchone()
         return dict(zip(cols, row)) if row else None
+
+    # ---- Keep working partial: put the exits back once when its limit fills (Simon, 2026-12-21) ----
+    # PENDING -> SENDING -> DONE | SKIPPED | CHECK. Ticking Keep working is the consent for this one send.
+
+    def add_rest_rebuild(self, order_id: int, symbol: str, side: str, n: float, size_before: float,
+                         stop: str, target: str | None, tif: str) -> None:
+        ts = now_iso()
+        with self._lock, self._con:
+            self._con.execute("insert or ignore into rest_rebuild values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                              (order_id, symbol, side, n, size_before, stop, target, tif, "PENDING", ts, ts, None))
+
+    def rest_rebuild(self, order_id: int) -> dict | None:
+        with self._lock:
+            cur = self._con.execute("select * from rest_rebuild where order_id=?", (order_id,))
+            cols = [c[0] for c in cur.description]
+            row = cur.fetchone()
+        return dict(zip(cols, row)) if row else None
+
+    def rest_rebuilds(self, state: str | None = None, since: str | None = None) -> list[dict]:
+        q, args = "select * from rest_rebuild where 1=1", []
+        if state:
+            q, args = q + " and state=?", args + [state]
+        if since:
+            q, args = q + " and created>=?", args + [since]
+        with self._lock:
+            cur = self._con.execute(q + " order by created", args)
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def set_rest_rebuild(self, order_id: int, state: str, detail: str | None = None,
+                         only_from: str | None = None) -> bool:
+        """Change the state; with only_from, only if it still is that state (an atomic claim)."""
+        with self._lock, self._con:
+            cur = self._con.execute(
+                "update rest_rebuild set state=?, detail=?, updated=? where order_id=?"
+                + (" and state=?" if only_from else ""),
+                (state, (detail or "")[:1000] or None, now_iso(), order_id) + ((only_from,) if only_from else ()))
+        return cur.rowcount == 1
 
     # ---- auto B/E: one stop move per ticket, PENDING -> SENDING -> DONE | FAILED | SKIPPED ----
 

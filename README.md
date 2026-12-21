@@ -88,6 +88,19 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   confirmation on every click) and either way you can send **no target**. The order then carries only
   what you picked; add the missing stop or target later from the trade (Set stop / Set target), and
   once it has both they are paired as one OCO.
+- **Day or GTC exits (stocks):** the stop and target end at the close unless you pick GTC; then they stay at
+  Schwab overnight. The entry itself is always Day. On an open trade, the Day | GTC switch on the Stop
+  and Target rows sends the same stop and target again with the other duration (with two targets, the farther
+  one is kept for the whole position). A GTC stop still only works in regular hours: after an overnight gap it can fill
+  well past its price. Known limit: on some accounts Schwab refuses the switch for a stop plus a target (it counts the old target
+  and the new one together and asks for buying power); nothing is sent then and your exits keep working.
+- **Keep working and All on a partial (stocks and options):** tick Keep working and a partial limit stays at
+  Schwab until it fills, instead of going to market after 3 seconds. The position has no stop while it works
+  (Schwab cancels the stop and target when the limit enters), and only Close and Cancel orders are taken for it.
+  When it fills, the app puts the same stop and target back once on what is left (only while the app runs).
+  All sends the whole position: with Keep working, as one working limit.
+- **P&L in percent:** a small grey percent next to every dollar P&L (open, realized, closed trades), from the
+  money in the trade. Options show percent of the premium; spreads and futures show none.
 - **Options on the ticket:** switch the ticket to Option, type the underlying, pick the expiry, calls
   or puts and a strike from the chain (bid, ask, mark, delta, spread and open interest), then buy to
   open or sell to open. Stop and targets are option prices; contracts are sized from your risk (one
@@ -279,7 +292,9 @@ steps with a video):
 ## Quick start
 
 Requirements: Windows 10 or 11 and [Python 3.11 or newer](https://www.python.org/downloads/)
-(tick "Add python.exe to PATH" when installing; `install.bat` below can install it for you). Mac and Linux work with the manual steps.
+(tick "Add python.exe to PATH" when installing; `install.bat` below can install it for you). **Python 3.13 is the tested version:** with a newer one, Windows
+Smart App Control can block a package the app needs. If that happens, install 3.13, delete the `.venv` folder and run
+`setup.bat` again. Mac and Linux work with the manual steps.
 
 **Windows, the easy way:** download the ZIP from the [latest release](https://github.com/simonro/edge-trader-for-schwab/releases/latest),
 unzip it, and double-click **`install.bat`**. It installs Python 3.13 with winget if your PC has no
@@ -326,6 +341,7 @@ folder across, run `setup.bat` once, then `launch.bat`.
 | `SCHWAB_APP_KEY`, `SCHWAB_APP_SECRET` | Your Schwab app (required). |
 | `SCHWAB_CALLBACK_URL` | Must match your app's callback URL. Default `https://127.0.0.1`. |
 | `SCHWAB_TOKENS_DB` | Where Schwabdev keeps the tokens. Default `~/.schwabdev/tokens.db`. |
+| `SCHWAB_ACCOUNT` | Which linked Schwab account to use (last 4 digits, full number, or hashValue). Default: the first account. |
 | `SCHWAB_ENV_FILE` | Read the keys from another app's `.env`, to share one Schwab sign-in between apps. |
 | `COMPANION_PORT` | The local port. Default `8770`. |
 | `EDGE_TRADER_NO_UPDATE_CHECK` | `1` turns off the daily check for a newer release. |

@@ -23,6 +23,9 @@
   ::-webkit-scrollbar-thumb { background: #2e3a48; border-radius: 4px; } ::-webkit-scrollbar-thumb:hover { background: #3a4858; }
   .num, td.n { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .pos { color: var(--green); } .neg { color: var(--red); } .mut { color: var(--muted); } .amb { color: var(--amber); }
+  .pc { color: var(--muted); font-size: 0.78em; font-weight: 500; margin-left: 0.4em; white-space: nowrap; letter-spacing: 0; }
+  .li .pc { margin: 0 7px 0 0; }
+  .exitbox .pl .pc, .cw .hero .v .pc { font-size: 14px; font-weight: 600; vertical-align: 0.15em; }
   .lbl { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); font-weight: 600; }
 
   /* Buttons look pressable: raised fill, border, bottom shadow, hover, focus ring. */
@@ -51,6 +54,8 @@
     font: 600 12.5px var(--sans); cursor: pointer; white-space: nowrap; }
   .seg button.on { background: var(--raise-hi); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.5); }
   .seg button.on.long { background: var(--green); color: #06150f; } .seg button.on.short { background: var(--red); color: #fff; }
+  .seg.tifseg { margin-left: 6px; } .seg.tifseg button.btn.cx { height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+  .seg.tifseg button:disabled:not(.on) { opacity: .45; }
   .seg button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
   .in { height: 32px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-hi); background: #0a0d12;
     color: var(--text); font: 14px var(--mono); width: 96px; }
@@ -228,6 +233,9 @@
   .arow .ctl { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .arow .in { height: 36px; }
   .arow .gap { width: 12px; }
+  .pt-rest { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+  .pt-rest.on { color: var(--red); font-weight: 600; }
+  .pt-warn { flex-basis: 100%; color: var(--red); background: var(--red-bg); border-radius: 6px; padding: 5px 8px; font-size: 11.5px; font-weight: 600; }
   .why { font-size: 11px; color: #b8954a; }
   .trailpanel { grid-column: 1 / -1; display: grid; gap: 8px; margin-top: 4px; padding: 10px; border-radius: 8px;
     border: 1px solid rgba(76,141,255,.45); background: rgba(76,141,255,.06); }
@@ -390,6 +398,7 @@
     <span class="health" id="health" title="Connection: browser to companion server to Schwab">CONNECTING</span>
     <div class="fresh" id="fresh"></div>
     <span class="pill" id="status">starting</span>
+    <span class="pill only-main" id="acct" style="display:none" title="Active Schwab account (set SCHWAB_ACCOUNT in .env)"></span>
     <span class="sp"></span>
     <span class="pill" id="mkt-state"></span>
     <span class="rail-alerts only-main" id="rail-alerts"></span>
@@ -475,6 +484,7 @@
         <div class="th"><span class="t" id="t-t2title">Target</span><span id="t-t2sub"></span><span class="ovr" id="t-t2ovr"></span></div>
         <div class="chips"><span class="chips" id="t-r" style="flex:1"></span><input class="in" id="t-tp" inputmode="decimal" placeholder="or price"></div>
       </div>
+      <div class="fld" id="t-tiffld"><span class="lbl">Stop and target last</span><div class="seg full" id="t-tif"><button type="button" data-v="DAY" class="on" title="They end at today's close">Day</button><button type="button" data-v="GTC" title="Good till cancelled: they stay at Schwab overnight. The entry is always Day.">GTC (overnight)</button></div></div>
       <div class="planbox" id="t-calc"><span class="mut">Enter symbol, stop and risk.</span></div>
       <button id="t-go" class="btn buy" type="button" disabled>Place trade</button>
       <div class="tk-msg" id="t-msg"></div>
@@ -509,6 +519,10 @@ const pct = v => (v === null || v === undefined || isNaN(v)) ? "-" : (v > 0 ? "+
 const cls = v => v > 0 ? "pos" : v < 0 ? "neg" : "mut";
 const qty = v => Number(v).toLocaleString("en-US", {maximumFractionDigits: 2});
 const fmtR = v => (v >= 0 ? "+" : "") + v.toFixed(2) + "R";
+// P&L as a percent of the money in the trade, always shown next to $ and R: small and grey so it never
+// competes with them. Fewer decimals as it grows (an option can move +250%). Nothing when unknown.
+const pctTxt = v => (v > 0 ? "+" : v < 0 ? "-" : "") + Math.abs(v).toFixed(Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2) + "%";
+const pctS = v => v == null || !isFinite(v) ? "" : `<span class="pc num">${pctTxt(v)}</span>`;
 const tET = iso => iso ? new Date(iso).toLocaleTimeString("en-US", {timeZone: "America/New_York", hour: "numeric", minute: "2-digit"}) : "-";
 const dur = s => s == null ? "-" : s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s/60)}m` : `${(s/3600).toFixed(1)}h`;
 const ago = iso => iso ? (Date.now() - new Date(iso).getTime()) / 1000 : null;
@@ -555,6 +569,7 @@ let SEL = null, SEL_CLEARED = false, UI_SEQ = null, LOCKED = false;
 const POS_MSG = {};   // symbol -> {cls, text} from the last action on it
 const MS_INPUT = {};  // symbol -> typed new stop price (survives the 2 s re-render)
 const PT_INPUT = {};  // symbol -> typed partial share count
+const PT_REST = {};   // symbol -> "Keep working" ticked: the partial limit never goes to market (memory only, off after a reload)
 const AD_INPUT = {};  // symbol -> typed Add shares count
 // Price modes of a Partial / Add row. Bid+ / Ask- (a quarter of the spread inside the quote) are stocks only.
 const MODE_NAME = {mid: "mid", market: "market", ask: "ask", bid: "bid", bidplus: "Bid+", askminus: "Ask-"};
@@ -731,6 +746,11 @@ function loadPrefs(rev) {
     if (lastState) render(lastState);
   }).catch(() => {}).finally(() => { PREFS_LOADING = false; });
 }
+document.addEventListener("change", e => {
+  const c = e.target.closest?.("[data-ptrest]"); if (!c) return;
+  PT_REST[c.dataset.ptrest] = c.checked;
+  if (lastState) render(lastState);
+});
 document.addEventListener("input", e => {
   if (e.target.classList?.contains("tg-input")) TG_INPUT[e.target.dataset.symbol] = e.target.value.trim();
   else if (e.target.classList?.contains("pt-input")) PT_INPUT[e.target.dataset.symbol] = e.target.value.trim();
@@ -801,7 +821,7 @@ function renderDayList(st) {
       <div class="r2"><span>${p.asset_type === "OPTION" ? esc(p.display.replace(p.underlying + " ", "")) + " · " : ""}${px(p.avg_price)} / ${px(p.last)}</span>
         <span class="held">${p.held === "MIXED" ? `<span class="tag est" title="Carried and traded today">MIXED</span>`
           : p.held === "CARRIED" ? `<span class="tag" title="Held from before today">CARRIED</span>` : ""}
-        ${r ? `<span class="num ${cls(r.live_r)}">${fmtR(r.live_r)}</span>` : p.held === "CARRIED" ? "" : `<span>R not set</span>`}</span></div>
+        ${pctS(p.open_pnl_pct)}${r ? `<span class="num ${cls(r.live_r)}">${fmtR(r.live_r)}</span>` : p.held === "CARRIED" ? "" : `<span>R not set</span>`}</span></div>
       <div class="r3"><span class="num">Stop ${p.trail ? `trail ${p.trail.level != null ? "~" + px(p.trail.level) : ""}` : p.stop_price != null ? px(p.stop_price) : "none"} · Tgt ${targetsTxt(p)}</span>${protTag(p)}</div></div>`;
   }).join("");
 }
@@ -890,21 +910,25 @@ function stopRow(p, sym, noR) {
         ${actionBtn(`be:${sym}`, "Stop to B/E", "be", {symbol: sym}, "", false, "act")}
         <input class="in ms-input" data-symbol="${esc(sym)}" inputmode="decimal" placeholder="price" value="${esc(MS_INPUT[sym] || "")}">
         ${actionBtn(`ms:${sym}`, "Move stop", "move", {symbol: sym}, "", false, "act")}
-        <button type="button" class="btn act" data-trailopen="${esc(sym)}">Change trail ${TRAIL_OPEN[sym] ? "▴" : "▾"}</button></div>
+        <button type="button" class="btn act" data-trailopen="${esc(sym)}">Change trail ${TRAIL_OPEN[sym] ? "▴" : "▾"}</button>
+        ${tifSeg(p, sym)}</div>
       ${TRAIL_OPEN[sym] ? trailPanel(p, sym, noR) : ""}</div>`;
   }
   const one = trailStartInfo(p, {unit: "R", value: 1, basis: "MARK"}), half = trailStartInfo(p, {unit: "R", value: 0.5, basis: "MARK"});
   const loose = [one?.looser ? "1R" : null, half?.looser ? "0.5R" : null].filter(Boolean);
   const ab = p.auto_be, abTxt = !ab ? "" : ab.state === "PENDING" ? `auto B/E at ${px(ab.trigger)}`
     : ab.state === "SENDING" ? "auto B/E sending" : ab.state === "DONE" ? "auto B/E done" : `auto B/E ${ab.state.toLowerCase()}, see log`;
-  return `<div class="arow"><div class="al">Stop<small>${p.stop_price != null ? `${px(p.stop_price)} · ${qty(p.stop_qty || 0)}/${qty(p.qty)}` : "none seen"}${abTxt ? `<br><span class="${ab.state === "FAILED" ? "neg" : ab.state === "PENDING" ? "amb" : ""}">${esc(abTxt)}</span>` : ""}</small></div>
+  const rr = p.rest_rebuild, rrTxt = !rr ? "" : rr.state === "PENDING" ? `stop ${rr.stop}${rr.target ? ` + target ${rr.target}` : ""} comes back when the limit fills`
+    : rr.state === "SENDING" ? "putting the stop back" : "";
+  return `<div class="arow"><div class="al">Stop<small>${p.stop_price != null ? `${px(p.stop_price)} · ${qty(p.stop_qty || 0)}/${qty(p.qty)}` : "none seen"}${abTxt ? `<br><span class="${ab.state === "FAILED" ? "neg" : ab.state === "PENDING" ? "amb" : ""}">${esc(abTxt)}</span>` : ""}${rrTxt ? `<br><span class="amb">${esc(rrTxt)}</span>` : ""}</small></div>
     <div class="ctl">${actionBtn(`be:${sym}`, "Stop to B/E", "be", {symbol: sym}, "", false, "act")}
       ${actionBtn(`trl1:${sym}`, "Trail 1R", "trail", {symbol: sym, unit: "R", value: 1, basis: "MARK"}, "", noR, "act")}
       ${actionBtn(`trl05:${sym}`, "Trail 0.5R", "trail", {symbol: sym, unit: "R", value: 0.5, basis: "MARK"}, "", noR, "act")}
       <button type="button" class="btn act${TRAIL_OPEN[sym] ? " on" : ""}" data-trailopen="${esc(sym)}">Trail ${TRAIL_OPEN[sym] ? "▴" : "▾"}</button>
       <span class="gap"></span>
       <input class="in ms-input" data-symbol="${esc(sym)}" inputmode="decimal" placeholder="price" value="${esc(MS_INPUT[sym] || "")}">
-      ${actionBtn(`ms:${sym}`, p.stop_price == null ? "Set stop" : "Move stop", "move", {symbol: sym}, "", false, "act")}</div>
+      ${actionBtn(`ms:${sym}`, p.stop_price == null ? "Set stop" : "Move stop", "move", {symbol: sym}, "", false, "act")}
+      ${tifSeg(p, sym)}</div>
     ${loose.length && !TRAIL_OPEN[sym] ? `<div class="warnline">Trail ${loose.join(" and ")} would start looser than your stop ${px(p.stop_price)} (${loose.map(u => `${u} at ${px((u === "1R" ? one : half).start)}`).join(", ")}).</div>` : ""}
     ${noR ? `<div class="warnline mut" style="color:var(--muted)">Trail in R needs a companion entry; use Trail ▾ with $ or %.</div>` : ""}
     ${TRAIL_OPEN[sym] ? trailPanel(p, sym, noR) : ""}</div>`;
@@ -967,7 +991,7 @@ function renderWorkspace(p, st) {
     <div class="ident">
       <div><span class="sym">${esc(p.display)}</span><span class="tags"><span class="tag ${p.side.toLowerCase()}">${p.side} ${qty(p.qty)}</span>${protTag(p)}${p.held !== "INTRADAY" ? `<span class="tag">${p.held}</span>` : ""}${p.ledger === "MISMATCH" ? `<span class="tag est" title="Fill history does not match Schwab's quantity yet">ledger?</span>` : ""}</span>
         <div class="sub">${r ? "companion ticket" : "opened outside the ticket"}${p.opened ? ` · opened ${tET(p.opened)}` : ""} · day ${money(p.day_pnl)}</div></div>
-      <div class="exitbox"><div class="pl ${cls(p.open_pnl)}">${money(p.open_pnl)}</div>
+      <div class="exitbox"><div class="pl ${cls(p.open_pnl)}">${money(p.open_pnl)}${pctS(p.open_pnl_pct)}</div>
         <div class="btns">${actionBtn(`sc:${sym}`, `Cancel orders (${nOrders})`, "symcancel", {symbol: sym}, "", nOrders === 0, "danger")}
           ${actionBtn(`cl:${sym}`, "Close", "close", {symbol: sym}, "", !open, "danger-solid")}</div></div>
     </div>
@@ -994,16 +1018,46 @@ function targetRow(p, sym, noR, tgtNote) {
         <div class="ctl">${[1, 1.5, 2, 3].map(v => actionBtn(`tr${v}:${sym}`, `${v}R`, "target", {symbol: sym, r: v}, "", noR, "act")).join("")}<span class="gap"></span>
           <input class="in ms-input tg-input" data-symbol="${esc(sym)}" inputmode="decimal" placeholder="price" value="${esc(TG_INPUT[sym] || "")}">
           ${actionBtn(`tg:${sym}`, nT ? "Replace target" : "Set target", "target", {symbol: sym, custom: 1}, "", false, "act")}
-          ${noR ? `<span class="why">R needs a companion entry: type a price</span>` : ""}</div>
+          ${noR ? `<span class="why">R needs a companion entry: type a price</span>` : ""}
+          ${tifSeg(p, sym)}</div>
         ${(p.stop_price == null && !p.trail) !== !nT ? `<div class="warnline mut" style="color:var(--muted)">${!nT ? "No target yet: Set target pairs it with the stop as one OCO." : "No stop yet: Set stop pairs it with the target as one OCO."}</div>` : ""}</div>`;
 }
+// How long the working stop and target last (stocks). With none working, the choice for the next Set stop,
+// Set target or trail; Day exits can be sent again as GTC at the same prices.
+const EX_TIF = {};      // symbol|opened -> "GTC", this window only
+const exKey = p => `${p.symbol}|${p.opened || ""}`;
+const exPick = sym => { const p = (lastState?.positions || []).find(x => x.symbol === sym);
+  return p && p.asset_type === "EQUITY" && p.opened && !p.exit_tif ? EX_TIF[exKey(p)] || "DAY" : "DAY"; };
+// One Day | GTC switch for the stop and target together (Simon, 2026-12-17), drawn on both rows. With working
+// exits, the other side re-sends them on that click; with none, it is the choice for the next Set stop / target.
+function tifSeg(p, sym) {
+  if (p.asset_type !== "EQUITY") return "";
+  const t = p.exit_tif, open = !!lastState?.trading?.market_open;
+  const lab = v => v === "GTC" ? "GTC" : "Day";
+  if (t === "UNKNOWN") return `<div class="seg tifseg" title="A GTC order from an earlier day could not be read yet: check thinkorswim"><button type="button" disabled>Day</button><button type="button" disabled>GTC</button></div><span class="why">not known now</span>`;
+  if (!t) return `<div class="seg tifseg" title="How long the next stop or target lasts. GTC stays at Schwab after the close.">${["DAY", "GTC"].map(v =>
+    `<button type="button" data-extif="${v}" data-exk="${esc(exKey(p))}" ${p.opened ? "" : "disabled"} class="${(EX_TIF[exKey(p)] || "DAY") === v ? "on" : ""}">${lab(v)}</button>`).join("")}</div>`;
+  const why = p.trail ? "Trailing stop: it would restart. Change Day / GTC in thinkorswim." : !open ? "Outside regular hours" : "";
+  const tip = why || "Same prices, sent again as one order for the whole position";
+  return `<div class="seg tifseg" title="${esc(tip)}">${["DAY", "GTC"].map(v => t === v
+    ? `<button type="button" class="on" disabled>${lab(v)}</button>`
+    : actionBtn(`tif:${sym}`, lab(v), "tif", {symbol: sym, tif: v}, "", !!why, "tifbtn")).join("")}</div>${t === "MIXED" ? `<span class="why">Day and GTC mixed</span>` : ""}`;
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-extif]"); if (!b) return;
+  EX_TIF[b.dataset.exk] = b.dataset.extif; if (lastState) render(lastState);
+});
 function partialRow(p, sym) {
-  return `<div class="arow"><div class="al">Partial<small>${partMode(p) === "market" ? "at market" : `limit at ${MODE_NAME[partMode(p)]}${p.asset_type === "EQUITY" ? offTxt(offOf("partial", PART_MODE)) : ""}, then market after 3 s`}</small></div>
+  const mkt = partMode(p) === "market", rest = !mkt && !!PT_REST[sym];
+  const at = `limit at ${MODE_NAME[partMode(p)]}${p.asset_type === "EQUITY" ? offTxt(offOf("partial", PART_MODE)) : ""}`;
+  return `<div class="arow"><div class="al">Partial<small>${mkt ? "at market · All = Close" : rest ? `${at}, keeps working` : `${at}, then market after 3 s · All = Close`}</small></div>
         <div class="ctl"><div class="seg">${rowModes(p.asset_type === "EQUITY").map(([v, t]) =>
             `<button type="button" data-pmode="${v}" class="${partMode(p) === v ? "on" : ""}">${t}</button>`).join("")}</div>${p.asset_type === "EQUITY" ? offBox("partial", PART_MODE) : ""}
-          ${[25, 50, 75].map(v => actionBtn(`pt${v}:${sym}`, `${v}%`, "partial", {symbol: sym, pct: v / 100}, "", false, "act")).join("")}<span class="gap"></span>
+          ${[25, 50, 75, 100].map(v => actionBtn(`pt${v}:${sym}`, v === 100 ? "All" : `${v}%`, "partial", {symbol: sym, pct: v / 100}, "", false, "act")).join("")}<span class="gap"></span>
           <input class="in ms-input pt-input" data-symbol="${esc(sym)}" inputmode="numeric" placeholder="${p.asset_type === "OPTION" ? "contracts" : "shares"}" value="${esc(PT_INPUT[sym] || "")}" style="width:${p.asset_type === "OPTION" ? 104 : 84}px">
-          ${actionBtn(`ptc:${sym}`, "Send", "partial", {symbol: sym, custom: 1}, "", false, "act")}</div></div>`;
+          ${actionBtn(`ptc:${sym}`, "Send", "partial", {symbol: sym, custom: 1}, "", false, "act")}
+          ${mkt ? "" : `<label class="pt-rest${rest ? " on" : ""}" title="Off: a limit not filled in 3 s is cancelled and the rest goes at market. On: the limit stays working until it fills or you cancel it."><input type="checkbox" data-ptrest="${esc(sym)}"${rest ? " checked" : ""}> Keep working</label>`}
+          ${rest ? `<span class="pt-warn">NO STOP while the limit works: Schwab cancels your stop and target when it enters. Until it fills only Close and Cancel orders work here. When it fills, the app puts the same stop (and target) back once on what is left, if there was a stop and the app is running; on All, or if the limit is cancelled, changed or expires, nothing is put back.</span>` : ""}</div></div>`;
 }
 function addRow(p, sym, open) {
   if (p.asset_type !== "EQUITY") return "";
@@ -1018,9 +1072,36 @@ function addRow(p, sym, open) {
         <div class="warnline mut" style="color:var(--muted)" data-addest="${esc(sym)}">${esc(addEstText(p, sym))}</div>
         <div class="warnline mut" style="color:var(--muted)">${!lastState?.trading?.armed ? "An add is an entry: arm entries first. " : ""}Schwab drops your stop/target while the add fills, then one OCO goes back on the full size; 1R is recalculated.</div></div>`;
 }
+// Protect fill (docs/PROTECT_FILL_PLAN.md): a partly filled bracket whose exits wait at Schwab.
+function protectText(x) {
+  const u = x.asset === "OPTION" ? "contracts" : "shares", NL = "\n";
+  const stop = x.trail ? "a trailing stop" : x.stop != null ? `stop ${px(x.stop)}` : null;
+  const exits = [stop, x.target != null ? `target ${px(x.target)}` : null].filter(Boolean).join(" + ");
+  return [`${x.symbol}: ${qty(x.filled)} of ${qty(x.qty)} filled. Schwab holds the stop and targets until the rest fills.`,
+    `Protect fill will:${NL}1. Cancel the unfilled ${qty(x.remaining)} (nothing more is bought).${NL}`
+      + `2. Send ${exits || "nothing"} on the ${qty(x.filled)} ${u} filled${stop && x.target != null ? " as one OCO" : ""}.`,
+    x.dropped?.length ? `Target ${x.dropped.map(px).join(", ")} is dropped (Schwab takes one exit OCO): use Partial for it.` : "",
+    stop ? "" : "The ticket had NO STOP: the position stays without one.",
+    "Schwab previews the new exits first; if it refuses them, nothing is cancelled."].filter(Boolean).join(NL + NL);
+}
+// A partly filled entry counts as stuck after 5 s: an order filling in pieces is not called stuck.
+const STUCK_GRACE = 5000;
+function stuckNow(st) {
+  return (st?.stuck_entries || []).filter(x => !x.first_fill || Date.now() - Date.parse(x.first_fill) >= STUCK_GRACE);
+}
+function protectBtn(x) {
+  if (!x.protectable) return `<span class="mut">cannot be protected here: ${esc(x.why)}. Fix it in thinkorswim</span>`;
+  return actionBtn(`protect:${x.order_id}`, "Protect fill", "protect", {order: x.order_id, symbol: x.symbol}, "", false, "sm danger");
+}
+function stuckLine(x) {
+  return `<b>${esc(x.symbol)}</b> entry ${qty(x.filled)} / ${qty(x.qty)} filled. Schwab holds its stop and targets until the rest fills: `
+    + `the ${qty(x.filled)} ${x.asset === "OPTION" ? "contracts" : "shares"} are NOT protected by them`;
+}
 function resultBox(p, sym) {
   const m = POS_MSG[sym], log = (lastState?.action_log || {})[sym] || [];
-  return `<div class="result ${m ? m.cls : ""}">${m ? `<b>Last result:</b> ${esc(m.text)}` : "No action on this position yet."}
+  const stuck = stuckNow(lastState).filter(x => x.symbol === sym)
+    .map(x => `<div class="result bad">${stuckLine(x)} ${protectBtn(x)}</div>`).join("");
+  return stuck + `<div class="result ${m ? m.cls : ""}">${m ? `<b>Last result:</b> ${esc(m.text)}` : "No action on this position yet."}
       ${m && m.resolve ? ` <button type="button" class="btn sm" data-resolve-close="${esc(sym)}">Resolve: I checked thinkorswim</button>` : ""}</div>
     <div class="log">${log.length ? log.slice(-10).reverse().map(e => `<div><b>${tET(e.t)}</b><span class="lg-${e.kind}">${esc(e.text)}</span></div>`).join("") : `<div>Nothing logged today.</div>`}</div>`;
 }
@@ -1090,7 +1171,7 @@ document.addEventListener("click", async e => {
   if (CONFIRM.busy.has(key)) return;
   CONFIRM.busy.add(key);
   b.disabled = true; b.textContent = "Working...";
-  if (["symcancel", "close", "be", "move", "partial", "target", "trail", "add"].includes(act)) {
+  if (["symcancel", "close", "be", "move", "partial", "target", "trail", "add", "tif"].includes(act)) {
     const sym = b.dataset.symbol;
     const pickGone = () => !!b.dataset.pick && !pickStrict(sym);
     if (pickGone()) {
@@ -1126,16 +1207,27 @@ document.addEventListener("click", async e => {
       CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
     }
     const ptFixed = parseInt(b.dataset.shares) > 0 ? parseInt(b.dataset.shares) : 0;   // a Pad button with a share count
-    const ptLabel = ptFixed ? `${ptFixed}` : b.dataset.custom ? `${PT_INPUT[sym]}` : `${Math.round(parseFloat(b.dataset.pct) * 100)}%`;
-    POS_MSG[sym] = {cls: "warn", text: {close: "Closing at market...", symcancel: "Cancelling orders...",
+    const ptLabel = ptFixed ? `${ptFixed}` : b.dataset.custom ? `${PT_INPUT[sym]}` : parseFloat(b.dataset.pct) >= 1 ? "all" : `${Math.round(parseFloat(b.dataset.pct) * 100)}%`;
+    // "Keep working" belongs to the workbench row only: a Pad button (its own data-mode) never carries it.
+    const ptRest = act === "partial" && !b.dataset.mode && !ptFixed && !!PT_REST[sym] && pMode !== "market";
+    if (act === "tif") {
+      const ts = (pPos?.targets_all || []).map(x => x.price), far = ts.length ? ts[ts.length - 1] : null;
+      const loose = pPos?.stop_price != null && pPos?.stop_best != null && pPos.stop_price !== pPos.stop_best;
+      if ((ts.length > 1 || loose) && !confirm(`Send the exits of ${sym} again as ${b.dataset.tif === "GTC" ? "GTC" : "Day"}?\n\n`
+          + (ts.length > 1 ? `Schwab takes one exit order: target ${ts.slice(0, -1).map(px).join(", ")} is dropped and ${px(far)} covers all ${qty(pPos.qty)} shares.\n` : "")
+          + (loose ? `The stops differ: ${px(pPos.stop_best)} covers all shares (${px(pPos.stop_price)} goes away).` : ""))) {
+        CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
+      }
+    }
+    POS_MSG[sym] = {cls: "warn", text: {close: "Closing at market...", tif: `Sending the stop and target again as ${b.dataset.tif === "GTC" ? "GTC" : "Day"}...`, symcancel: "Cancelling orders...",
                     be: "Moving stop to break-even...", move: `Moving stop to ${MS_INPUT[sym]}...`,
-                    partial: `Sending partial ${ptLabel} (${pMode}${offTxt(pOff)})...`,
+                    partial: ptLabel === "all" && !ptRest ? "Closing at market..." : `Sending partial ${ptLabel} (${pMode}${offTxt(pOff)}${ptRest ? ", keeps working" : ""})...`,
                     add: adFixed ? `Adding ${adFixed.shares} (${adFixed.mode}${offTxt(adFixed.offset)}, ${adFixed.stop === "risk" ? "keep risk" : "keep stop"})...`
                                : `Adding ${AD_INPUT[sym]} (${ADD_MODE}${offTxt(rowOff("add", ADD_MODE, sym))}, ${ADD_STOP === "risk" ? "keep risk" : "keep stop"})...`,
                     target: `Replacing target with ${b.dataset.custom ? TG_INPUT[sym] : b.dataset.r + "R"}...`,
                     trail: `Starting trailing stop ${unitTxt({unit: b.dataset.unit, value: b.dataset.value})}...`}[act]};
     if (SEL === sym && lastState) render(lastState);
-    const url = {close: "/api/position/close", symcancel: "/api/position/cancel_orders",
+    const url = {close: "/api/position/close", tif: "/api/position/exit_tif", symcancel: "/api/position/cancel_orders",
                  be: "/api/position/move_stop", move: "/api/position/move_stop",
                  partial: "/api/position/partial", add: "/api/position/add", target: "/api/position/set_target", trail: "/api/position/trail"}[act];
     const payload = act === "trail" ? {symbol: sym, unit: b.dataset.unit, value: parseFloat(b.dataset.value), basis: b.dataset.basis}
@@ -1145,9 +1237,12 @@ document.addEventListener("click", async e => {
       : act === "be" ? {symbol: sym, be: true}
       : act === "move" ? {symbol: sym, stop: MS_INPUT[sym]}
       : act === "partial" ? (ptFixed ? {symbol: sym, shares: ptFixed, mode: pMode, offset: pOff, only_part: true}
-                             : b.dataset.custom ? {symbol: sym, shares: parseInt(PT_INPUT[sym]), mode: pMode, offset: pOff}
-                                              : {symbol: sym, pct: parseFloat(b.dataset.pct), mode: pMode, offset: pOff})
+                             : b.dataset.custom ? {symbol: sym, shares: parseInt(PT_INPUT[sym]), mode: pMode, offset: pOff, rest: ptRest}
+                                              : {symbol: sym, pct: parseFloat(b.dataset.pct), mode: pMode, offset: pOff, rest: ptRest})
+      : act === "tif" ? {symbol: sym, tif: b.dataset.tif, expect: {qty: pPos?.qty, stop: pPos?.stop_best ?? pPos?.stop_price ?? null,
+                          targets: (pPos?.targets_all || []).map(x => x.price)}}
       : {symbol: sym};
+    if (["be", "move", "target", "trail"].includes(act) && exPick(sym) === "GTC") payload.exit_tif = "GTC";
     if (b.dataset.expect && (act === "move" || act === "target")) {
       // Sent from a chart: the server refuses it unless the position and the line still are what was dragged.
       try { payload.expect = JSON.parse(b.dataset.expect); } catch (err) { payload.expect = "unreadable"; }
@@ -1177,10 +1272,29 @@ document.addEventListener("click", async e => {
       if (act === "add" && r.ok && !adFixed) AD_INPUT[sym] = "";
       if (act === "target" && r.ok) TG_INPUT[sym] = "";
       if (act === "trail" && r.ok) TRAIL_OPEN[sym] = false;
-      POS_MSG[sym] = {cls: r.ok ? "ok" : "bad", text: r.ok ? (r.message || "Done.") : (r.error || r.message || "Failed."),
+      POS_MSG[sym] = {cls: r.ok ? (r.warn ? "warn" : "ok") : "bad", text: r.ok ? (r.message || "Done.") : (r.error || r.message || "Failed."),
                       resolve: !!r.unresolved_close};
     } catch (err) {
       POS_MSG[sym] = {cls: "warn", text: "Lost contact with the companion. Check thinkorswim."};
+    }
+    CONFIRM.busy.delete(key);
+    tick();
+    return;
+  }
+  if (act === "protect") {
+    const x = (lastState?.stuck_entries || []).find(y => String(y.order_id) === b.dataset.order);
+    const sym = b.dataset.symbol;
+    const q = confirm(x ? protectText(x) : "This entry is no longer waiting. Ask Schwab anyway?");
+    if (!q) { CONFIRM.busy.delete(key); if (lastState) render(lastState); return; }
+    POS_MSG[sym] = {cls: "warn", text: "Protecting the fill..."};
+    try {
+      // What the confirm showed: the server sends nothing if the entry changed since.
+      const expect = x ? {filled: x.filled, stop: x.stop, trail_offset: x.trail ? x.trail.offset : null, target: x.target} : null;
+      const r = await post("/api/ticket/protect", {order_id: Number(b.dataset.order), expect});
+      POS_MSG[sym] = {cls: r.ok ? (r.warn ? "warn" : "ok") : "bad", text: r.ok ? (r.message || "Done.") : (r.error || r.message || "Failed."),
+                      resolve: !!r.unresolved_close};
+    } catch (err) {
+      POS_MSG[sym] = {cls: "warn", text: "Lost contact with the companion during Protect fill. Check thinkorswim."};
     }
     CONFIRM.busy.delete(key);
     tick();
@@ -1239,7 +1353,7 @@ function renderClosed(rows) {
     h += `<tr><td class="xc">${tog}</td><td class="mut num">${tET(t.closed)}</td><td><b>${esc(t.display)}</b> <span class="tag ${t.side.toLowerCase()}">${t.side}</span></td>
       <td class="n">${qty(t.max_qty || t.exit_qty)}</td><td class="n mut">${px(t.avg_entry)} / ${px(t.avg_exit)}</td>
       <td class="n mut">${dur(t.hold_seconds)}</td>
-      <td class="n ${cls(t.net)}"><b>${t.net == null ? "unknown" : money(t.net)}</b></td><td>${flag}${window.journalCell ? journalCell(t) : ""}</td></tr>`;
+      <td class="n ${cls(t.net)}"><b>${t.net == null ? "unknown" : money(t.net)}</b>${t.net == null ? "" : pctS(t.pct)}</td><td>${flag}${window.journalCell ? journalCell(t) : ""}</td></tr>`;
     if (open) for (const e of ex) {
       const buy = e.qty > 0, eff = e.effect === "OPENING" ? "open" : e.effect === "CLOSING" ? "close" : "";
       h += `<tr class="exec"><td></td><td class="mut num">${tETs(e.time)}</td>
@@ -1272,6 +1386,8 @@ function render(st) {
   $("status").textContent = st.demo ? "DEMO: invented data, no orders" : (st.status || "starting");
   $("status").className = "pill" + (st.status === "live" && !st.demo ? "" : " warn");
   $("status").style.display = st.status === "live" && !st.demo ? "none" : "";
+  $("acct").textContent = st.account ? `acct ${st.account}` : "";
+  $("acct").style.display = st.account ? "" : "none";
   $("fresh").innerHTML = freshness(st.freshness);
   $("fresh").classList.toggle("allok", !$("fresh").querySelector(".dot:not(.ok)"));   // five green dots say nothing: show them only when one is not fine
   const hl = st.auth_hours_left;
@@ -1350,6 +1466,7 @@ const T = {stopType: "fixed", trailUnit: "R", trailBasis: "MARK", side: "LONG", 
            plan: null, ticketId: null, intentKey: null, sentKey: null, seq: 0, busy: false, timer: null, armed: false,
            // Option mode: the underlying typed in the symbol box, its expiries, the chain shown and the contract picked.
            asset: "EQUITY", und: "", exps: [], exp: null, pc: "CALL", chain: null, opt: null, chainSeq: 0,
+           tif: "DAY",             // how long the stop and target last (stocks): a new symbol starts on Day again
            sizeMode: "risk"};      // risk: size from the stop; qty: the number typed in the box
 const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
 function optName(sym) {          // "AAPL  261120C00230000" -> "AAPL 20 Nov 26 230C" (same as the dashboard)
@@ -1399,7 +1516,13 @@ function ticketReq() {
           stop_type: T.stopType, trail_unit: T.trailUnit, trail_value: parseFloat($("t-trailval").value) || 0,
           trail_basis: T.trailBasis, size_mode: T.sizeMode, qty: T.sizeMode === "qty" ? ($("t-qty").value.trim() || null) : null,
           targets: T.targets, limit_price: T.entry === "limit" ? ($("t-lmt").value.trim() || null) : null,
-          entry_offset: isOpt() ? 0 : offOf("ticket", T.entry)};
+          entry_offset: isOpt() ? 0 : offOf("ticket", T.entry), exit_tif: tifOn() ? T.tif : "DAY"};
+}
+// GTC exits: stocks only, and only when the ticket has a stop or a target to keep.
+const tifOn = () => !isOpt() && !(T.stopType === "none" && T.targets === 0);
+function renderTif() {
+  $("t-tiffld").style.display = tifOn() ? "" : "none";
+  [...$("t-tif").children].forEach(b => b.classList.toggle("on", b.dataset.v === T.tif));
 }
 // The ticket's Ask / Bid offset box: shown for a stock entry at the ask or the bid.
 function syncTicketOff() {
@@ -1418,8 +1541,10 @@ function ticketReady() {
   return parseInt(q.qty) > 0 && stopOk;
 }
 const keyOf = q => [q.symbol, q.side, q.stop, q.risk, q.r, q.entry, q.target_price, q.split, q.t1_r, q.t1_price,
-                    q.stop_type, q.trail_unit, q.trail_value, q.trail_basis, q.size_mode, q.qty, q.targets, q.limit_price, q.entry_offset].join("|");
+                    q.stop_type, q.trail_unit, q.trail_value, q.trail_basis, q.size_mode, q.qty, q.targets, q.limit_price, q.entry_offset, q.exit_tif].join("|");
 let lookupSeq = 0, lookupTimer = null, LAST_Q = null;
+// The quote's spread after bid / ask (ticket line): plain cents, nothing when either side is missing or crossed.
+const sprTxt = p => p && p.bid != null && p.ask != null && p.ask >= p.bid ? ` · spread <span class="num">${(p.ask - p.bid).toFixed(p.ask < 1 ? 4 : 2)}</span>` : "";
 function showName(q) {
   const el = $("t-name");
   LAST_Q = q;
@@ -1429,7 +1554,7 @@ function showName(q) {
   const p = T.plan && T.plan.ok ? T.plan : null;
   el.innerHTML = `<b>${esc(q.name || q.symbol)}</b> · <span class="num" style="color:var(--text)">${px(q.last)}</span>`
     + (q.change_pct != null ? ` <span class="num ${cls(q.change_pct)}">${pct(q.change_pct)}</span>` : "")
-    + (p ? ` · bid <span class="num">${px(p.bid)}</span> · ask <span class="num">${px(p.ask)}</span>` : "");
+    + (p ? ` · bid <span class="num">${px(p.bid)}</span> · ask <span class="num">${px(p.ask)}</span>${sprTxt(p)}` : "");
 }
 // ---- Option mode: underlying -> expiry -> calls / puts -> strike ----
 function showOptName() {
@@ -1437,7 +1562,7 @@ function showOptName() {
   el.innerHTML = c && c.underlying === T.und ? `<b>${esc(c.underlying_name || c.underlying)}</b> · <span class="num" style="color:var(--text)">${px(c.underlying_price)}</span>` : "";
   sel.innerHTML = (T.chainStale ? `<span class="amb">Strike prices not updated for ${T.chainStale} s.</span> ` : "")
     + (T.opt ? `Selected <b>${esc(optName(T.opt.symbol))}</b>${T.opt.penny ? " · penny steps" : " · nickel steps"}`
-    + (p ? ` · bid <span class="num">${px(p.bid)}</span> · ask <span class="num">${px(p.ask)}</span>` : "") : "");
+    + (p ? ` · bid <span class="num">${px(p.bid)}</span> · ask <span class="num">${px(p.ask)}</span>${sprTxt(p)}` : "") : "");
 }
 const fmtK = k => Number.isInteger(k) ? `${k}` : `${k}`.replace(/0+$/, "");
 function renderChain() {
@@ -1536,7 +1661,7 @@ function markChainAge() {
 setInterval(markChainAge, 1000);   // also while a refresh request hangs, not only when it ends
 setInterval(refreshChain, CHAIN_REFRESH_MS);
 function setAsset(a) {
-  T.asset = a;
+  T.asset = a; T.tif = "DAY";
   [...$("t-asset").children].forEach(x => x.classList.toggle("on", x.dataset.v === a));
   const o = a === "OPTION";
   $("t-optbox").style.display = o ? "" : "none";
@@ -1595,6 +1720,7 @@ function onTicketEdit() {
   const k = keyOf(ticketReq());
   if (k !== T.intentKey) { T.intentKey = k; T.ticketId = crypto.randomUUID(); }
   renderTargets();
+  renderTif();
   renderTicket();
   scheduleRefresh();
 }
@@ -1666,6 +1792,7 @@ function renderTicket() {
         <div class="pr"><span class="mut">Target 2 · ${tR(p.target, p.target_r)} · ${qty(p.qty2)}</span><span class="num pos">${esc(p.target)}</span></div>`
       : !p.has_target ? `<div class="pr"><span class="mut">No target: add one later in Manage</span><span class="num">none</span></div>`
       : `<div class="pr"><span class="mut">Target${p.target_r != null ? " · " + tR(p.target, p.target_r) : ""} · ${qty(p.qty)}</span><span class="num pos">${esc(p.target)}</span></div>`}
+      ${ticketReq().exit_tif === "GTC" ? `<div class="pr amb" style="font-size:12px">GTC: ${[p.has_stop ? "stop" : "", p.has_target ? "target" : ""].filter(Boolean).join(" and ")} stay at Schwab overnight. A stop only works in regular hours: after a gap it can fill well past its price.${p.be_trigger ? " Auto B/E only works today." : ""}</div>` : ""}
       ${p.per_share ? `<div class="pr tot"><span>Risk${p.market ? " (estimate)" : ""} · ${o ? `${px(p.per_share)}/ct × ${p.multiplier} · ${p.side === "LONG" ? "cost" : "credit"}` : `${px(p.per_share)}/sh · notional`} ${money(p.notional, false)}</span><span class="num">${money(p.planned_risk, false)}</span></div>`
       : `<div class="pr tot"><span>Risk · ${p.has_stop ? "set by the trail (no stop price)" : "undefined (no stop)"} · ${o ? (p.side === "LONG" ? "cost" : "credit") : "notional"} ${money(p.notional, false)}</span><span class="num ${p.has_stop ? "" : "neg"}">${p.has_stop ? "trail" : "—"}</span></div>`}
       ${(p.warnings || []).map(w => `<div class="pr ${w.startsWith("NO STOP") || w.startsWith("A short option with no stop") ? "neg" : "amb"}" style="font-size:12px${w.startsWith("NO STOP") ? ";font-weight:700" : ""}">${esc(w)}</div>`).join("")}`;
@@ -1714,7 +1841,7 @@ async function submitTicket() {
                 r: p.r_multiple, entry: p.entry, target_price: req.target_price, t1_price: req.t1_price,
                 size_mode: p.size_mode, qty: p.size_mode === "qty" ? p.qty : null, targets: req.targets,
                 limit_price: p.entry === "limit" ? p.limit : null, entry_offset: p.entry_offset || 0,
-                confirm_no_stop: !p.has_stop,
+                confirm_no_stop: !p.has_stop, exit_tif: req.exit_tif,
                 expected_limit: p.limit, expected_qty: p.qty, expected_target: p.has_target ? p.target : null,
                 split: p.split, t1_r: p.t1_r, expected_qty1: p.qty1 || 0, expected_target1: p.target1,
                 stop_type: req.stop_type, trail_unit: req.trail_unit, trail_value: req.trail_value,
@@ -1727,7 +1854,7 @@ async function submitTicket() {
       T.sentOrderId = r.order_id ?? null;
       msg.className = "tk-msg ok";
       msg.textContent = r.duplicate ? `Already sent: order ${r.order_id ?? "(id pending)"}.`
-        : `Sent: order ${r.order_id ?? "(id pending)"}, ${r.plan.asset === "OPTION" ? (r.plan.side === "LONG" ? "buy to open" : "sell to open") : r.plan.side} ${r.plan.qty} ${r.plan.asset === "OPTION" ? optName(r.plan.symbol) : r.plan.symbol} ${r.plan.market ? "at market" : "@ " + r.plan.limit}, stop ${r.plan.has_stop ? (r.plan.stop || "trailing") : "none"}, target ${r.plan.has_target ? r.plan.target : "none"}.`;
+        : `Sent: order ${r.order_id ?? "(id pending)"}, ${r.plan.asset === "OPTION" ? (r.plan.side === "LONG" ? "buy to open" : "sell to open") : r.plan.side} ${r.plan.qty} ${r.plan.asset === "OPTION" ? optName(r.plan.symbol) : r.plan.symbol} ${r.plan.market ? "at market" : "@ " + r.plan.limit}, stop ${r.plan.has_stop ? (r.plan.stop || "trailing") : "none"}, target ${r.plan.has_target ? r.plan.target : "none"}${body.exit_tif === "GTC" ? " (GTC)" : ""}.`;
     } else {
       if (r.status === "RATE_LIMITED") T.ticketId = crypto.randomUUID();   // nothing placed: retry allowed
       else if (r.status || r.duplicate) T.sentKey = T.intentKey;   // reached Schwab: this intent is spent
@@ -1854,6 +1981,7 @@ $("t-trailunit").addEventListener("click", e => { const b = e.target.closest("bu
   $("t-trailval").value = T.trailUnit === "%" ? "0.5" : T.trailUnit === "$" ? (isOpt() ? "0.10" : "1.00") : "1"; renderStopType(); onTicketEdit(); });
 $("t-trailbasis").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; T.trailBasis = b.dataset.v; renderStopType(); onTicketEdit(); });
 $("t-trailval").addEventListener("input", () => onTicketEdit());
+$("t-tif").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; T.tif = b.dataset.v; onTicketEdit(); });
 $("t-split").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; T.split = parseFloat(b.dataset.v); onTicketEdit(); });
 $("t-r").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; T.r = parseFloat(b.dataset.v); $("t-tp").value = ""; onTicketEdit(); });
 $("t-t1r").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; T.t1r = parseFloat(b.dataset.v); $("t-t1p").value = ""; onTicketEdit(); });
@@ -1862,7 +1990,7 @@ $("t-t1r").addEventListener("click", e => { const b = e.target.closest("button")
   if (id === "t-sym") {
     // A new symbol never inherits the last one's prices: the Lmt, stop and targets are cleared.
     const sym = $("t-sym").value.trim().toUpperCase();
-    if (sym !== T.lastSym) { ["t-lmt", "t-stop", "t-tp", "t-t1p"].forEach(x => { $(x).value = ""; }); }
+    if (sym !== T.lastSym) { T.tif = "DAY"; ["t-lmt", "t-stop", "t-tp", "t-t1p"].forEach(x => { $(x).value = ""; }); }
     if (isOpt() && sym !== T.und) {
       // A new underlying drops the old contract at once, not when its expiries load: no plan or
       // in-flight chain answer can bring the previous contract back.
@@ -2044,7 +2172,7 @@ function updateVoiceBtn() {
 // Spoken on the main page when a position opens, grows or shrinks, and when a round trip closes
 // (with its net P&L). Built from the dashboard state, so it hears thinkorswim fills too. Nothing
 // is spoken for what was already there at page load, or while data is stale.
-const TV = {pos: null, closed: null, acctAt: null, flat: {}, said: {}};
+const TV = {pos: null, closed: null, acctAt: null, flat: {}, said: {}, stuck: new Set()};
 function sayName(p) {
   if (p.asset_type === "OPTION") {
     const m = /([\d.]+)([CP])$/.exec(p.display || "");
@@ -2058,6 +2186,12 @@ function announceTrades(st) {
   if (VIEW || !st.summary) return;
   const acct = (st.freshness || {}).account || {};
   const now = Date.now(), msgs = [];
+  // A partly filled bracket whose stop still waits at Schwab: said once per entry.
+  for (const x of stuckNow(st)) {
+    if (TV.stuck.has(x.order_id)) continue;
+    TV.stuck.add(x.order_id);
+    msgs.push(`${x.symbol} entry partly filled, ${qty(x.filled)} of ${qty(x.qty)}. The stop is not live. Protect fill.`);
+  }
   const closedKeys = new Set((st.closed || []).map(t => `${t.symbol}|${t.opened}|${t.closed}`));
   // Closed trades: only once the fill history is complete, or the first full load would read out
   // every trade of the day.

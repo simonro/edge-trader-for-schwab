@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 
@@ -22,7 +23,8 @@ from ..bracket import PENNY_ALL_ROOTS, put_call
 from ..orders import TERMINAL
 from ..pnl import ET
 from ..trading import INDEX_ROOTS, _odd_deliverable, _occ_root, _all_symbols, _nodes, market_open, regular_hours_text, terminal_ids
-from .spreads import expiration_of, leg_fills
+from .outside import holds, vertical_of
+from .spreads import ADOPTED, expiration_of, leg_fills
 
 log = logging.getLogger("companion.spreads")
 
@@ -450,6 +452,84 @@ class SpreadDesk:
         self.book.set_state(sid, "UNKNOWN", f"HTTP {r.status_code}: check thinkorswim, then Resolve")
         return {"ok": False, "status": "UNKNOWN", "spread_id": sid,
                 "error": f"Schwab answered HTTP {r.status_code}. The spread MAY be live: check thinkorswim."}
+
+    # ---- take over a vertical opened in thinkorswim -------------------------------------------
+
+    def adopt(self, order_id, offered: set[int]) -> dict:
+        """"Manage as spread": record a vertical opened outside the companion as a spread, so its paired
+        Close, target and stop work on it and nothing acts on one leg alone. Sends nothing to Schwab (no
+        arming, any hour). Everything is read again now: the order itself, what the account holds, and that
+        nothing else is working on the two contracts. `offered`: orders the dashboard recognizes now."""
+        if not self.book:
+            return {"ok": False, "error": "Spreads are not available in this build."}
+        try:
+            oid = int(order_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "missing order id"}
+        if oid not in offered:
+            return {"ok": False, "error": "The dashboard does not show that order as one open spread with all its fills (yet)."}
+        if not self.t._send_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Another order action is in progress."}
+        try:
+            return self._adopt_locked(oid)
+        except Exception as e:
+            log.exception("taking over a spread failed")
+            return {"ok": False, "error": f"Not taken over: {e}"[:300]}
+        finally:
+            self.t._send_lock.release()
+
+    def release(self, spread_id: str) -> dict:
+        """"Stop managing": undo the takeover. Sends nothing."""
+        if not self.book:
+            return {"ok": False, "error": "Spreads are not available in this build."}
+        if not self.t._send_lock.acquire(blocking=False):
+            return {"ok": False, "error": "Another order action is in progress."}
+        try:
+            ok, why = self.book.release(spread_id)
+            if ok:
+                self.t.store.log_action("spread_adopt", None, None, "RELEASED", spread_id)
+            return {"ok": ok, "spread_id": spread_id, "error": why}
+        finally:
+            self.t._send_lock.release()
+
+    def _adopt_locked(self, oid: int) -> dict:
+        client = self.t._ensure()
+        r = self.t._logged("order_details", lambda: client.order_details(self.t._hash, oid))
+        if r.status_code != 200:
+            return {"ok": False, "error": f"Could not read order {oid} (HTTP {r.status_code})."}
+        order = r.json()
+        v = vertical_of(order)
+        if not v or v["order_id"] != oid:
+            return {"ok": False, "error": f"Order {oid} is not a filled vertical that can be managed here."}
+        if datetime.now(ET).date() > date.fromisoformat(v["expiration"]):
+            return {"ok": False, "error": "Past expiration: check settlement in thinkorswim."}
+        syms = [l["symbol"] for l in v["legs"]]
+        gate = self.t._spread_gate(syms)
+        if gate:
+            return {"ok": False, "error": gate["error"]}
+        for s in syms:
+            blocked = self.t._blocked(s, client)
+            if blocked:
+                return {"ok": False, "error": blocked["error"]}
+        qty: dict[str, float] = {}
+        for x in self.t._positions(client):
+            s = (x.get("instrument") or {}).get("symbol")
+            qty[s] = float(x.get("longQuantity") or 0) - float(x.get("shortQuantity") or 0)
+        if not holds(v, qty):
+            return {"ok": False, "error": "The account no longer holds exactly this spread: " + ", ".join(
+                f"{qty.get(s, 0.0):+g} {s.strip()}" for s in syms) + "."}
+        working = self._working_on(client, set(syms))
+        if working:
+            return {"ok": False, "error": f"Working order(s) {', '.join(map(str, working))} touch these contracts: "
+                                          "cancel them first, then take the spread over."}
+        self.t.store.save_orders([order])
+        sid = self.book.create(f"{ADOPTED}{oid}-{uuid.uuid4().hex[:8]}", v["underlying"], v["kind"], v["legs"], v["qty"],
+                               state="OPEN", ticket={**v["ticket"], "request": None, "preview": None},
+                               entry=order, opened=v["created"])
+        if sid is None:
+            return {"ok": False, "error": "A contract of this spread is already a leg of another companion spread."}
+        self.t.store.log_action("spread_adopt", v["underlying"], oid, "DONE", sid)
+        return {"ok": True, "spread_id": sid, "order_id": oid}
 
     def _working_on(self, client, syms: set[str], exclude: frozenset = frozenset()) -> list[int]:
         """Order ids, read now, that can still execute and touch any of these contracts (today's

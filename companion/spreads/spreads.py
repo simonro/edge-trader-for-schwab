@@ -1,7 +1,8 @@
 """Option spreads: the ledger the companion's own spread tickets own.
 
-the spreads plan, slice 1. A spread is created only by a companion ticket (slice 2); a
-spread entered in thinkorswim stays separate legs. Each contract of an active spread is
+the spreads plan, slice 1. A spread is created by a companion ticket (slice 2), or by the user's
+"Manage as spread" click on a vertical opened in thinkorswim (outside.py recognizes those; until
+that click they are only drawn as one row and nothing is reserved). Each contract of an active spread is
 reserved: no other spread may hold it, and the single-leg actions (Close, partial, stop,
 target, trail, cancel, a new ticket) refuse it, so a leg can never be dismantled alone.
 
@@ -37,6 +38,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from datetime import date, datetime, timezone
 
@@ -70,6 +72,7 @@ RESOLVABLE = {"BROKEN", "EXPIRED_CHECK", "NEEDS_ACTION", "UNKNOWN", "SENDING"}
 OCC_DATE = re.compile(r"^[A-Z0-9.]{1,6} *(\d{6})[CP]\d{8}$")
 ROLES = ("entry", "close", "target")        # a spread's own orders
 EXITS = ("close", "target")
+ADOPTED = "outside-"                        # ticket id prefix of a spread taken over from thinkorswim
 
 
 def own_orders(sp: dict) -> list[tuple[str, int]]:
@@ -129,15 +132,19 @@ class SpreadBook:
                 store._con.execute("alter table spreads add column target_order_id integer")
         self._mismatch: dict[str, tuple[int, object]] = {}   # per spread: (disagreements, last observation)
         self.stops = StopWatch(store)                          # app-watched stops (slice 4)
+        self._old: tuple = (None, [], 0.0)                     # stored vertical orders: (held contracts and day, orders, read at)
         self.on_fire = None          # set by the routes: send a fired stop's close (Send when hit)
 
     # ---- ledger -------------------------------------------------------------------------
 
     def create(self, ticket_id: str, underlying: str, kind: str, legs: list[dict], qty: int,
-               state: str = "PENDING", ticket: dict | None = None) -> str | None:
+               state: str = "PENDING", ticket: dict | None = None, entry: dict | None = None,
+               opened: str | None = None) -> str | None:
         """A new spread and its reservations in one transaction; None when any contract is
         already held by another active spread (no shared contracts in phase 1). `ticket` holds
-        what the ticket showed (width, entry limit, max loss and gain, breakeven, the request)."""
+        what the ticket showed (width, entry limit, max loss and gain, breakeven, the request).
+        A vertical taken over from thinkorswim passes its finished `entry` order (recorded with its
+        fills in the same transaction) and when it `opened`."""
         sid = "sp-" + uuid.uuid4().hex[:12]
         exp = min((expiration_of(l["symbol"]) for l in legs), default=None)
         con = self.store._con
@@ -149,12 +156,17 @@ class SpreadBook:
                                 "state, detail, entry_order_id, close_order_id, created, updated) "
                                 "values (?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (sid, ticket_id, underlying, kind, qty, exp.isoformat() if exp else None,
-                                 state, "created", None, None, now, now))
+                                 state, "created", entry["orderId"] if entry else None, None, opened or now, now))
                     for i, l in enumerate(legs):
                         con.execute("insert into spread_legs values (?,?,?,?,?)",
                                     (sid, i, l["symbol"], l["side"], int(l.get("ratio", 1))))
                         con.execute("insert into spread_reservations values (?,?,?)", (l["symbol"], sid, now))
-                    con.execute("insert into spread_events values (?,?,?,?,?)", (sid, now, state, None, "created"))
+                    con.execute("insert into spread_events values (?,?,?,?,?)",
+                                (sid, now, state, entry["orderId"] if entry else None,
+                                 "taken over from outside the companion" if entry else "created"))
+                    for sym, q in (leg_fills(entry) if entry else {}).items():
+                        con.execute("insert into spread_fills values (?,?,?,?,?,?,?)",
+                                    (sid, entry["orderId"], "entry", sym, q, entry.get("status"), now))
                     if ticket is not None:
                         con.execute("insert into spread_tickets values (?,?,?,?,?,?,?,?,?,?,?)",
                                     (sid, ticket_id, ticket.get("put_call"), ticket.get("width"),
@@ -233,6 +245,7 @@ class SpreadBook:
         v = {k: sp.get(k) for k in ("spread_id", "underlying", "kind", "qty", "state", "detail", "legs",
                                     "expiration", "entry_order_id", "close_order_id", "target_order_id",
                                     "created", "ticket", "hold")}
+        v["adopted"] = str(sp.get("ticket_id") or "").startswith(ADOPTED)      # opened outside, taken over
         v["order_ids"] = sorted({int(o) for o in [sp.get("entry_order_id"), sp.get("close_order_id"),
                                                   sp.get("target_order_id")] + [f["order_id"] for f in sp.get("fills") or []]
                                  if o})
@@ -259,6 +272,38 @@ class SpreadBook:
             fills.sort(key=lambda f: (f.time, f.id))
             v["fill_ids"] = list(dict.fromkeys(f.id for f in fills))
         return views
+
+    def outside(self, orders: list[dict], positions: list[dict], today: date) -> list[dict]:
+        """Verticals held that no active spread of the ledger owns: opened in thinkorswim (or released by
+        Resolve). For display, and what "Manage as spread" may take over. `positions`: dashboard rows."""
+        from .outside import recognize
+        free = [p for p in positions if p.get("asset_type") == "OPTION" and not self.owner_of([p["symbol"]])]
+        if len(free) < 2:
+            return []
+        key = (today, frozenset(p["symbol"] for p in free))
+        # Older orders come from the store, read again for a new set of contracts or day, and every
+        # OLD_ORDERS seconds (a GTC entry from days ago is in no other list once it has filled).
+        if self._old[0] != key or time.monotonic() - self._old[2] > OLD_ORDERS:
+            with self.store._lock:
+                rows = self.store._con.execute("select payload from orders where payload like '%\"VERTICAL\"%'").fetchall()
+            self._old = (key, [json.loads(r[0]) for r in rows], time.monotonic())
+        by_id = {o.get("orderId"): o for o in self._old[1]}
+        by_id.update({o.get("orderId"): o for o in orders if o.get("complexOrderStrategyType") == "VERTICAL"})
+        acts = {}
+        for p in free:
+            for f in p.get("fill_ids") or []:
+                acts.setdefault(str(f).split(":")[0], []).append(f)
+        order_of = {}
+        if acts:
+            ids = [int(a) for a in acts if a.isdigit()]
+            with self.store._lock:
+                for i in range(0, len(ids), 500):
+                    part = ids[i:i + 500]
+                    for act, oid in self.store._con.execute(
+                            f"select activity_id, order_id from transactions where activity_id in "
+                            f"({','.join('?' * len(part))})", part):
+                        order_of.update({f: oid for f in acts[str(act)]})
+        return recognize(list(by_id.values()), free, order_of, today)
 
     def watch_stops(self, views: list[dict], quotes: dict, market_open: bool) -> list[dict]:
         """Each shown spread with its watch-only stop status (`stop`, or None), after one look at the
@@ -353,6 +398,23 @@ class SpreadBook:
         if changed:
             self.clear_hold(spread_id)
         return changed, None
+
+    def release(self, spread_id: str) -> tuple[bool, str | None]:
+        """Undo "Manage as spread": the spread leaves the ledger and its legs are ordinary positions again.
+        Only one taken over from outside, OPEN, with no order and no app stop of its own left."""
+        sp = self.get(spread_id)
+        if not sp:
+            return False, "No such spread."
+        if not str(sp["ticket_id"] or "").startswith(ADOPTED):
+            return False, "Only a spread opened outside Edge Trader can be released."
+        if sp["state"] != "OPEN" or sp.get("hold"):
+            return False, f"Only an OPEN spread can be released (this one is {sp['state']})."
+        if self.stops.get(spread_id):
+            return False, "Remove its app stop first."
+        last = {f["order_id"]: f["status"] for f in sp["fills"]}
+        if any(last.get(oid) not in TERMINAL for _, oid in own_orders(sp)):
+            return False, "One of its orders may still be working: cancel it first."
+        return self.set_state(spread_id, "RESOLVED", "no longer managed here"), None
 
     def _save_fills(self, spread_id: str, role: str, order: dict) -> None:
         now = now_iso()
@@ -518,6 +580,7 @@ class SpreadBook:
         return "OPEN", f"{held_units:g} spread(s) open"
 
 
+OLD_ORDERS = 20.0       # seconds between two looks at the stored vertical orders
 JUST_SENT = 30.0        # seconds an order the companion just placed may be missing from Schwab's list
 
 

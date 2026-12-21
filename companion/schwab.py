@@ -78,6 +78,43 @@ def auth_hours_left() -> float | None:
     return None if age is None else (REFRESH_TOKEN_DAYS - age) * 24
 
 
+def mask_account(value: str) -> str:
+    s = (value or "").strip()
+    return f"...{s[-4:]}" if len(s) >= 4 else "***"
+
+
+def configured_account() -> str:
+    return os.environ.get("SCHWAB_ACCOUNT", "").strip()
+
+
+def select_account(accts: list[dict], selector: str | None = None) -> dict:
+    """Pick one linked account using SCHWAB_ACCOUNT (full number, last 4 digits, or hashValue).
+    Falls back to accts[0] when unset so single-account setups stay unchanged."""
+    if not accts or not isinstance(accts, list):
+        raise ValueError("no linked accounts returned")
+    raw = (configured_account() if selector is None else selector).strip()
+    if not raw:
+        chosen = accts[0]
+        if not isinstance(chosen, dict) or not chosen.get("hashValue"):
+            raise ValueError("linked account entry is missing hashValue")
+        return chosen
+    norm = raw.replace("-", "")
+    valid = [a for a in accts if isinstance(a, dict) and a.get("hashValue")]
+    matches = []
+    for a in valid:
+        num = str(a.get("accountNumber") or "").replace("-", "")
+        if a["hashValue"] == raw or (num and num == norm) or (len(norm) == 4 and num.endswith(norm)):
+            matches.append(a)
+    if len(matches) == 1:
+        return matches[0]
+    avail = ", ".join(mask_account(str(a.get("accountNumber") or "")) for a in valid)
+    if not matches:
+        raise ValueError(f"SCHWAB_ACCOUNT={mask_account(raw)} did not match any linked account ({avail})")
+    raise ValueError(
+        f"SCHWAB_ACCOUNT={mask_account(raw)} matched {len(matches)} accounts; use the full account number or hashValue"
+    )
+
+
 class ReadOnlyClient:
     """Wraps schwabdev.Client and exposes only the methods in its allowlist."""
 

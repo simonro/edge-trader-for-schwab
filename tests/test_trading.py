@@ -424,7 +424,7 @@ class Broker(FakeClient):
         return JsonResp(200, rows)
 
     def replace_order(self, _h, oid, body):
-        """Like Schwab/thinkorswim: old stop REPLACED, new stop added to the same OCO."""
+        """Like Schwab/thinkorswim: old stop or target REPLACED, the new one added to the same OCO."""
         self.replaced = getattr(self, "replaced", []) + [(oid, body)]
         for o in self.orders.values():
             for parent in [o] + list(o.get("childOrderStrategies") or []):
@@ -433,7 +433,8 @@ class Broker(FakeClient):
                     if k.get("orderId") == oid:
                         k["status"] = "REPLACED"
                         new = {**k, "orderId": oid + 1000, "status": "WORKING",
-                               "stopPrice": float(body["stopPrice"])}
+                               **({"stopPrice": float(body["stopPrice"])} if "stopPrice" in body else {}),
+                               **({"price": float(body["price"])} if "price" in body else {})}
                         kids.append(new)
                         return Resp(201, {"Location": f".../orders/{oid + 1000}"})
         return Resp(400, text="not found")
@@ -706,12 +707,18 @@ def test_reconcile_requires_full_unique_match(trader, monkeypatch):
     assert t["status"] == "ACCEPTED" and t["order_id"] == 4
 
 
+def _oco_path(trader, monkeypatch):
+    """Set target with the in-place replace switched off: tests of the new-OCO rebuild."""
+    monkeypatch.setattr(trader, "_replace_target", lambda *a, **k: None)
+
+
 def _mu_quote(trader, monkeypatch, bid=906.0, ask=906.2):
     monkeypatch.setattr(trading.time, "sleep", lambda s: None)
     monkeypatch.setattr(trader, "quote", lambda s, max_age=0: {"bid": bid, "ask": ask})
 
 
 def test_set_target_in_r_sends_one_oco_with_the_current_stop(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     _mu_quote(trader, monkeypatch)
     trader._client = Broker([_mu_oco()])                      # short 57, stop 913.23, target 900.18
     basis = {"side": "SHORT", "entry": 910.0, "rps": 3.0}     # frozen R from the ticket
@@ -724,6 +731,7 @@ def test_set_target_in_r_sends_one_oco_with_the_current_stop(trader, monkeypatch
 
 
 def test_set_target_at_a_price_and_refusals(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     _mu_quote(trader, monkeypatch)
     trader._client = Broker([_mu_oco()])
     assert not trader.set_target("MXR", None, 2, [], set(), None)["ok"]           # no R basis
@@ -1017,6 +1025,7 @@ def test_auto_breakeven_leaves_a_stop_from_another_order_alone(trader, monkeypat
 
 
 def test_auto_breakeven_follows_an_oco_the_companion_rebuilt(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     # META 2026-11-02: Replace target rebuilt the OCO and Auto B/E then skipped at +1R.
     _mu_quote(trader, monkeypatch)
     trader._client = Broker([_ticket_tree(_mu_oco())])              # MXR short 57, stop 913.23
@@ -1039,6 +1048,7 @@ def test_auto_breakeven_follows_an_oco_the_companion_rebuilt(trader, monkeypatch
 
 
 def test_a_target_that_fills_as_it_enters_reports_the_close(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     # TSLA 2026-11-02: the new target filled within a second and the result said "check thinkorswim".
     _mu_quote(trader, monkeypatch)
 
@@ -1115,7 +1125,11 @@ def test_auto_breakeven_rereads_an_old_gtc_entry_that_looks_open(trader, monkeyp
     assert not getattr(trader._client, "replaced", [])
     # Pass 3: the same entry nested inside an older OCO group.
     group = {"orderId": 79, "orderStrategyType": "OCO", "status": "WORKING", "childOrderStrategies": [stale]}
-    trader._client = OldGtc([_filled_entry(_mu_oco())])
+
+    class OldGroup(OldGtc):
+        def order_details(self, h, oid):
+            return JsonResp(200, group) if oid == 79 else super().order_details(h, oid)
+    trader._client = OldGroup([_filled_entry(_mu_oco())])
     tid2 = _pending_autobe(trader, "t2")
     assert trader.store.set_auto_be(tid2, "SENDING", only_from="PENDING")
     r = trader.auto_breakeven(tid2, "MXR", "SHORT", 908.0, [group], set())
@@ -1133,13 +1147,14 @@ def test_a_claimed_ticket_still_gets_the_rebuilt_exits(trader, monkeypatch):
 
 
 def test_the_link_is_kept_when_the_check_read_is_late(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     # ChatGPT audit 2026-11-02 (medium): Schwab accepted the OCO but the read after it missed it.
     _mu_quote(trader, monkeypatch)
     trader._client = Broker([_filled_entry(_mu_oco())])
     tid = _pending_autobe(trader)
     real, calls = trader._fresh_orders, []
 
-    def late(client, orders=None):
+    def late(client, orders=None, symbol=None, **kw):
         calls.append(1)
         return real(client, orders) if len(calls) == 1 else []
     monkeypatch.setattr(trader, "_fresh_orders", late)
@@ -1149,6 +1164,7 @@ def test_the_link_is_kept_when_the_check_read_is_late(trader, monkeypatch):
 
 
 def test_a_filled_target_is_only_a_close_when_the_account_is_flat(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     # ChatGPT audit 2026-11-02 (medium): the exit size can be smaller than the position.
     _mu_quote(trader, monkeypatch)
 
@@ -1374,6 +1390,7 @@ def test_option_move_stop_on_a_penny_class_keeps_pennies(trader, monkeypatch):
 
 
 def test_option_set_target_refuses_an_off_grid_price(trader, monkeypatch):
+    _oco_path(trader, monkeypatch)        # the new-OCO rebuild (a trailing stop, or exits not in one OCO)
     _opt_quote(trader, monkeypatch)
     trader._client = OptBroker([_opt_oco()])
     r = trader.set_target(OPT, "0.93", None, [], set(), None)     # nickel grid: sent as typed or not at all
@@ -1776,7 +1793,7 @@ def test_stopless_r_stays_frozen_once_shown(trader):
 def test_a_set_stop_is_recorded_as_soon_as_schwab_accepts_it(trader, monkeypatch):
     _quote_mark(trader, monkeypatch)
     trader._client = Broker([_mu_trailing()])
-    monkeypatch.setattr(trader, "_fresh_orders", lambda client, orders=None: [])   # never shows up
+    monkeypatch.setattr(trader, "_fresh_orders", lambda client, orders=None, symbol=None, **kw: [])   # never shows up
     r = trader.move_stop("MXR", "910.00", [], set())
     assert trader._client.placed and "Not confirmed" in r.get("message", r.get("error", ""))
     assert [st for st, _ in trader.store.stops_since("MXR", "2000-01-01")] == ["910.00"]
@@ -2207,6 +2224,7 @@ def test_a_server_error_on_a_rebuilt_stop_says_it_may_be_placed(trader, monkeypa
 
 def test_new_ticket_sees_an_older_gtc_exit_from_the_poller_snapshot(trader, monkeypatch):
     b = Broker([], position=("MXR", 100.0, "EQUITY"))     # today's order read has nothing
+    b.order_details = lambda h, oid: JsonResp(200, _long_oco())      # ... but it still works when asked by id
     trader._client = b
     r = trader.submit(req(symbol="MXR"), [_long_oco()], set())   # last week's GTC OCO, from the 59-day sweep
     assert not r["ok"] and "already hold 100 MXR" in r["error"] and b.placed == [], r

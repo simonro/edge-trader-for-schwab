@@ -19,6 +19,15 @@ if errorlevel 1 (
     goto :fail
 )
 
+python -c "import sys; sys.exit(0 if sys.version_info < (3, 14) else 1)"
+if errorlevel 1 (
+    echo WARNING: this Python is newer than 3.13, the version Edge Trader is tested with. You have:
+    python --version
+    echo On some PCs Windows Smart App Control blocks parts made for a newer Python. If Edge Trader does
+    echo not start, install Python 3.13, delete the .venv folder and run setup.bat again.
+    echo.
+)
+
 echo [1/3] Creating the Python environment in .venv
 if not exist ".venv\Scripts\python.exe" (
     python -m venv .venv

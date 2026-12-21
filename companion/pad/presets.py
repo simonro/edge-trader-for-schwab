@@ -332,6 +332,7 @@ def submit_mismatch(button: dict, body: dict, stop_box) -> str | None:
             and body.get("target_price") in (None, "") and body.get("limit_price") in (None, "")
             and num(body.get("split")) == want["split"]
             and body.get("t1_price") in (None, "")
+            and body.get("exit_tif") in (None, "", "DAY")          # a pad button's exits are Day
             and (not want["split"] or num(body.get("t1_r")) == want["t1_r"]))
     if same and want["size_mode"] == "risk":
         same = num(body.get("risk")) == want["risk"]
