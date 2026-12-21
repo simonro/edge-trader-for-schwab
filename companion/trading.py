@@ -586,7 +586,7 @@ class Trader:
                     raise RuntimeError("several linked accounts and the dashboard has not picked one yet")
                 saved = self.store.get_setting("account_hash")
                 if saved and saved != hashes[0]:
-                    raise RuntimeError("data/companion.db belongs to a different Schwab account")
+                    raise RuntimeError(f"data/{getattr(self.store, 'path', None) and self.store.path.name or 'companion.db'} belongs to a different Schwab account")
                 self._hash = hashes[0]
             self._client = client
         return self._client

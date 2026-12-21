@@ -90,6 +90,13 @@
   @keyframes pulse { 50% { opacity: .55; } }
   button.pill { background: none; font-family: var(--sans); cursor: pointer; } button.pill:hover { border-color: var(--line-hi); color: var(--text); }
   .pill { font-size: 11.5px; padding: 3px 9px; border-radius: 12px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .acct-menu { position: absolute; z-index: 60; margin-top: 26px; background: var(--panel, #15181d); border: 1px solid var(--line-hi);
+    border-radius: 8px; padding: 6px; min-width: 190px; box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 12.5px; }
+  .acct-menu button { display: block; width: 100%; text-align: left; padding: 6px 8px; background: none; border: 0; color: var(--text);
+    border-radius: 5px; cursor: pointer; font-family: var(--mono); } .acct-menu button:hover:not([disabled]) { background: rgba(255,255,255,.06); }
+  .acct-menu button[disabled] { color: var(--green); cursor: default; } .acct-menu .note { color: var(--muted); padding: 6px 8px 2px; max-width: 260px; }
+  .acct-over { position: fixed; inset: 0; z-index: 99; background: rgba(8,10,13,.82); display: flex; align-items: center; justify-content: center;
+    color: var(--text); font-size: 16px; text-align: center; padding: 20px; }
   .pill.warn { color: var(--amber); border-color: rgba(214,165,43,.5); background: var(--amber-bg); }
   .pill.bad { color: var(--red); border-color: rgba(229,83,75,.5); background: var(--red-bg); }
   .pill.open { color: var(--green); border-color: rgba(63,182,139,.45); }
@@ -398,7 +405,7 @@
     <span class="health" id="health" title="Connection: browser to companion server to Schwab">CONNECTING</span>
     <div class="fresh" id="fresh"></div>
     <span class="pill" id="status">starting</span>
-    <span class="pill only-main" id="acct" style="display:none" title="Active Schwab account (set SCHWAB_ACCOUNT in .env)"></span>
+    <button type="button" class="pill only-main" id="acct" style="display:none" title="Active Schwab account: click to switch"></button><div id="acct-menu" class="acct-menu" style="display:none"></div>
     <span class="sp"></span>
     <span class="pill" id="mkt-state"></span>
     <span class="rail-alerts only-main" id="rail-alerts"></span>
@@ -1386,8 +1393,8 @@ function render(st) {
   $("status").textContent = st.demo ? "DEMO: invented data, no orders" : (st.status || "starting");
   $("status").className = "pill" + (st.status === "live" && !st.demo ? "" : " warn");
   $("status").style.display = st.status === "live" && !st.demo ? "none" : "";
-  $("acct").textContent = st.account ? `acct ${st.account}` : "";
-  $("acct").style.display = st.account ? "" : "none";
+  if (Date.now() - ACCT.at > 10000) { ACCT.at = Date.now(); acctLoad(); }
+  acctShowPill(st);
   $("fresh").innerHTML = freshness(st.freshness);
   $("fresh").classList.toggle("allok", !$("fresh").querySelector(".dot:not(.ok)"));   // five green dots say nothing: show them only when one is not fine
   const hl = st.auth_hours_left;
@@ -1497,9 +1504,16 @@ const ENTRY_TXT = {mid: "limit at mid", bid: "limit at bid", ask: "limit at ask"
 const post = (url, body, ms = 25000) => {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), ms);
-  return fetch(url, {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1"},
+  return fetch(url, {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1", "X-Edge-Account": window.EDGE_ACCT || ""},
     body: JSON.stringify(body || {}), signal: ctl.signal})
-    .then(r => r.json()).finally(() => clearTimeout(timer));
+    .then(async r => {
+      const j = await r.json();
+      if (r.status === 409 && j && j.detail) {      // this window is on another account: nothing was sent
+        setTimeout(() => location.reload(), 1500);
+        return {ok: false, error: j.detail, message: j.detail};
+      }
+      return j;
+    }).finally(() => clearTimeout(timer));
 };
 function riskValue() {
   const c = parseFloat($("t-risk-custom").value);
@@ -2052,6 +2066,13 @@ async function tick() {
     const r = await fetch("/api/state", {cache: "no-store", signal: ctl.signal});
     clearTimeout(t);
     lastState = await r.json();
+    // The account this server runs on. A change (an account switch, or the first connect after a start)
+    // reloads this window, so it never shows or acts on another account; the server also refuses any POST
+    // carrying an old token.
+    if (lastState.acct_token) {
+      if (window.EDGE_ACCT && window.EDGE_ACCT !== lastState.acct_token) { location.reload(); return; }
+      window.EDGE_ACCT = lastState.acct_token;
+    }
     lastOk = Date.now();
     updateHealth();          // health first, so the render below draws buttons with the right state
     render(lastState);
@@ -2172,6 +2193,77 @@ function updateVoiceBtn() {
 // Spoken on the main page when a position opens, grows or shrinks, and when a round trip closes
 // (with its net P&L). Built from the dashboard state, so it hears thinkorswim fills too. Nothing
 // is spoken for what was already there at page load, or while data is stale.
+// ---- account menu (2026-12-21): one of the login's accounts; switching restarts the app on it ----
+const ACCT = {menu: null, at: 0};
+async function acctLoad() {
+  try { const r = await fetch("/api/account", {cache: "no-store"}); if (r.ok) ACCT.menu = await r.json(); } catch (e) { /* next time */ }
+}
+function acctMenuHtml(m) {
+  const rows = m.accounts.map(a => a.current
+    ? `<button type="button" disabled>✓ ${esc(a.label)} (in use)</button>`
+    : `<button type="button" data-acct-id="${esc(a.id)}" data-acct-label="${esc(a.label)}"${m.can_switch ? "" : " disabled"}>${esc(a.label)}</button>`).join("");
+  const clear = m.picked ? `<button type="button" data-acct-clear="1">Forget my pick (use the first account)</button>` : "";
+  const note = m.pinned ? "SCHWAB_ACCOUNT in .env picks the account. Remove that line to switch here."
+    : m.fatal ? (m.status || "The picked account is not available.")
+    : "Switching disarms trading and restarts the app on that account. Orders at Schwab are not touched.";
+  return rows + clear + `<div class="note">${esc(note)}</div>`;
+}
+function acctShowPill(st) {
+  const am = ACCT.menu, many = !!am && am.accounts.length > 1, fix = !!am && am.picked && am.fatal;
+  $("acct").textContent = st.account ? `acct ${st.account}${many ? " ▾" : ""}` : fix ? "Account ▾" : many ? "Pick account ▾" : "";
+  $("acct").style.display = (st.account || many || fix) ? "" : "none";
+}
+async function acctSend(url, body, label) {
+  let r;
+  try { r = await post(url, body); } catch (err) { r = {ok: false, error: String(err)}; }
+  if (r && r.needs_confirm) {
+    if (!confirm(`${r.error}\n\nSwitch anyway?`)) return;
+    return acctSend(url, {...body, confirm_pending: true}, label);
+  }
+  if (!r || !r.ok) { alert((r && (r.error || r.detail)) || "Could not switch."); return; }
+  const over = document.createElement("div");
+  over.className = "acct-over";
+  over.innerHTML = `<div><div id="acct-over-msg">${esc(r.message || `Switching to ${label}...`)}</div>` +
+    `<div style="margin-top:14px"><button type="button" class="pill" onclick="location.reload()">Reload</button></div></div>`;
+  document.body.appendChild(over);
+  const t0 = Date.now(), old = window.EDGE_ACCT;
+  await new Promise(res => setTimeout(res, 2500));
+  while (Date.now() - t0 < 90000) {
+    try {
+      const st = await (await fetch("/api/state", {cache: "no-store"})).json();
+      if (st.acct_token && st.acct_token !== old && st.acct_token !== "none") { location.reload(); return; }
+      if (st.status && /account/i.test(st.status)) $("acct-over-msg").textContent = st.status;
+    } catch (err) { /* restarting */ }
+    await new Promise(res => setTimeout(res, 1000));
+  }
+  $("acct-over-msg").textContent = `Not back yet. Check data/companion.log, and start the app again if it is not running.`;
+}
+document.addEventListener("click", async e => {
+  const menu = $("acct-menu");
+  if (e.target.closest("#acct")) {
+    await acctLoad();
+    const m = ACCT.menu;
+    if (!m || (m.accounts.length < 2 && !m.picked)) return;
+    menu.innerHTML = acctMenuHtml(m);
+    const at = $("acct").getBoundingClientRect();       // fixed under the pill: never cut off by the header
+    Object.assign(menu.style, {position: "fixed", top: `${Math.round(at.bottom + 4)}px`, left: `${Math.round(at.left)}px`,
+                               marginTop: "0", maxHeight: `${Math.max(160, innerHeight - at.bottom - 16)}px`, overflowY: "auto"});
+    menu.style.display = menu.style.display === "none" ? "" : "none";
+    return;
+  }
+  const b = e.target.closest("[data-acct-id], [data-acct-clear]");
+  if (!b) { if (!e.target.closest("#acct-menu")) menu.style.display = "none"; return; }
+  menu.style.display = "none";
+  if (b.dataset.acctClear) {
+    if (!confirm("Forget the picked account? Trading is disarmed and the app restarts on the first account of your login.")) return;
+    return acctSend("/api/account/clear", {}, "the first account");
+  }
+  const label = b.dataset.acctLabel;
+  if (!confirm(`Switch to account ${label}?\n\nTrading is disarmed and the app restarts on that account (a few seconds). ` +
+               "Your orders and positions at Schwab are not touched.")) return;
+  return acctSend("/api/account/switch", {id: b.dataset.acctId}, label);
+});
+
 const TV = {pos: null, closed: null, acctAt: null, flat: {}, said: {}, stuck: new Set()};
 function sayName(p) {
   if (p.asset_type === "OPTION") {

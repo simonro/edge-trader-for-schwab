@@ -84,7 +84,45 @@ def mask_account(value: str) -> str:
 
 
 def configured_account() -> str:
-    return os.environ.get("SCHWAB_ACCOUNT", "").strip()
+    """The account selector in force: SCHWAB_ACCOUNT in .env (pinned, wins), else the account picked in the
+    header menu (data/account_choice), else "" (the first linked account)."""
+    return os.environ.get("SCHWAB_ACCOUNT", "").strip() or saved_choice().get("hash", "")
+
+
+def account_pinned() -> bool:
+    return bool(os.environ.get("SCHWAB_ACCOUNT", "").strip())
+
+
+def _choice_file():
+    from .store import DATA
+    return DATA / "account_choice.json"
+
+
+def saved_choice() -> dict:
+    """The account picked in the header menu: {"hash", "last4"}, or {}."""
+    import json
+    try:
+        d = json.loads(_choice_file().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("hash"), str) and d["hash"] else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_choice() -> None:
+    try:
+        _choice_file().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def save_choice(account_hash: str, last4: str) -> None:
+    """Written whole, then renamed: a crash never leaves half a file."""
+    import json
+    f = _choice_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"hash": account_hash, "last4": last4}), encoding="utf-8")
+    os.replace(tmp, f)
 
 
 def select_account(accts: list[dict], selector: str | None = None) -> dict:
@@ -109,7 +147,11 @@ def select_account(accts: list[dict], selector: str | None = None) -> dict:
         return matches[0]
     avail = ", ".join(mask_account(str(a.get("accountNumber") or "")) for a in valid)
     if not matches:
-        raise ValueError(f"SCHWAB_ACCOUNT={mask_account(raw)} did not match any linked account ({avail})")
+        where = "SCHWAB_ACCOUNT=" + mask_account(raw) if account_pinned() or selector else (
+            "The account picked in the header (" + mask_account(saved_choice().get("last4", "")) + ")")
+        hint = (" Your Schwab login covers only this account: sign in again and tick the others at Schwab."
+                if len(valid) == 1 else "")
+        raise ValueError(f"{where} did not match any linked account ({avail}).{hint}")
     raise ValueError(
         f"SCHWAB_ACCOUNT={mask_account(raw)} matched {len(matches)} accounts; use the full account number or hashValue"
     )

@@ -36,7 +36,7 @@
   async function jpost(url, body, ms = 20000, keepalive = false) {
     const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
     try {
-      const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1"},
+      const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1", "X-Edge-Account": window.EDGE_ACCT || ""},
         body: JSON.stringify(body || {}), signal: ctl.signal, keepalive});
       let d = null;
       try { d = await r.json(); } catch (e) { /* not JSON */ }

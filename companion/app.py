@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,12 +24,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__
+from . import __version__, schwab
 from .bracket import price_offset
 from .poller import Poller
 from .trading import OCC_RE, Trader, quote_fields
 from .view import private_view
 
+log = logging.getLogger("companion.app")
 STATIC = Path(__file__).resolve().parent / "static"
 PORT = int(os.environ.get("COMPANION_PORT", "8770"))
 ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
@@ -59,7 +61,28 @@ class DemoPoller:
     def cooldown_left(self): return 0.0
 
 
-poller = DemoPoller() if DEMO else Poller()
+def _account_store():
+    """The data file of the account in force (SCHWAB_ACCOUNT, else the header pick, else the first)."""
+    from .store import DB, Store, db_for, seed_settings
+    sel = schwab.configured_account()
+    try:
+        path = db_for(sel, "" if schwab.account_pinned() else schwab.saved_choice().get("last4", ""))
+        if path != DB:
+            seed_settings(path, DB)      # first use of this account's file: the user's own settings come along
+        return Store(path), None
+    except Exception as e:               # never guess a file: run with nothing stored and say why
+        logging.getLogger("companion").exception("account data file")
+        return Store(Path(":memory:")), f"account data file: {e}"
+
+
+if DEMO:
+    poller = DemoPoller()
+else:
+    _store, _store_err = _account_store()
+    poller = Poller(_store)
+    if _store_err:
+        poller._fatal_account_error = True     # never connects: nothing is read, stored or sent
+        poller.status = _store_err
 trader = Trader(poller.store)
 poller.trader = trader
 trader.on_request = poller.note_external_request
@@ -104,9 +127,21 @@ async def only_local_host(request: Request, call_next):
     return await call_next(request)
 
 
+def _account_token() -> str:
+    """Names the account this process serves, without its number: a hash of the account's hashValue,
+    or "none" before the account is known. Every window sends it back; a window still showing another
+    account (it has not reloaded since a switch) is refused, so nothing it sends can reach this account."""
+    import hashlib
+    h = getattr(poller, "account_hash", None)
+    return hashlib.sha256(h.encode()).hexdigest()[:16] if h else "none"
+
+
 def _guard(request: Request) -> None:
     if request.headers.get("x-companion") != "1":
         raise HTTPException(403, "missing X-Companion header")
+    tok = request.headers.get("x-edge-account")
+    if (tok or os.environ.get("EDGE_ACCOUNT_TOKEN_OPTIONAL") != "1") and tok != _account_token():
+        raise HTTPException(409, "This window shows another account or an older start of the app: reload it. Nothing was sent.")
     origin = request.headers.get("origin")
     if origin and origin not in ORIGINS:
         raise HTTPException(403, "cross-origin request refused")
@@ -182,8 +217,150 @@ def state():
     snap = poller.snapshot()
     if PRIVATE:
         snap = private_view(snap)
-    return JSONResponse({**snap, "ui": UI, "update": UPDATE["info"], "demo": DEMO,
+    return JSONResponse({**snap, "ui": UI, "update": UPDATE["info"], "demo": DEMO, "acct_token": _account_token(),
                          "version": __version__, "features": FEATURES}, headers={"Cache-Control": "no-store"})
+
+
+# ---- account menu (Simon, 2026-12-21): pick one of the login's accounts; the app restarts on it ----
+SWITCH = {"busy": False}
+
+
+def _row_id(account_hash: str) -> str:
+    import hashlib
+    return hashlib.sha256(("row:" + account_hash).encode()).hexdigest()[:12]
+
+
+def _menu() -> dict:
+    accts = [] if (DEMO or PRIVATE) else [a for a in (getattr(poller, "linked", None) or [])
+                                           if isinstance(a, dict) and a.get("hashValue")]
+    cur = getattr(poller, "account_hash", None)
+    rows = [{"id": _row_id(a["hashValue"]), "label": schwab.mask_account(str(a.get("accountNumber") or "")),
+             "current": a["hashValue"] == cur} for a in accts]
+    picked = bool(schwab.saved_choice()) and not schwab.account_pinned() and not (DEMO or PRIVATE)
+    fatal = bool(getattr(poller, "_fatal_account_error", False))
+    return {"accounts": rows, "pinned": schwab.account_pinned(), "switching": SWITCH["busy"], "picked": picked,
+            "fatal": fatal and not PRIVATE, "status": (getattr(poller, "status", "") or "") if fatal and not PRIVATE else "",
+            "can_switch": len(rows) > 1 and not schwab.account_pinned() and not (DEMO or PRIVATE)}
+
+
+@app.get("/api/account")
+def account_menu():
+    return _menu()
+
+
+def _switch(body: dict, clear: bool = False) -> dict:
+    """Runs in a worker thread (it waits on the order lock). On the user's click only."""
+    if DEMO or PRIVATE:
+        return {"ok": False, "error": "Not available in demo or private mode."}
+    if schwab.account_pinned():
+        return {"ok": False, "error": "SCHWAB_ACCOUNT in .env picks the account. Remove that line to use this menu."}
+    if SWITCH["busy"]:
+        return {"ok": False, "error": "A switch is already under way."}
+    a, label = None, "the first account"
+    if not clear:
+        accts = [x for x in (getattr(poller, "linked", None) or []) if isinstance(x, dict) and x.get("hashValue")]
+        a = next((x for x in accts if _row_id(x["hashValue"]) == body.get("id")), None)
+        if a is None:
+            return {"ok": False, "error": "That account is not in the list any more. Reload the page."}
+        label = schwab.mask_account(str(a.get("accountNumber") or ""))
+        if a["hashValue"] == getattr(poller, "account_hash", None):
+            return {"ok": False, "error": f"Already on {label}."}
+    elif not schwab.saved_choice():
+        return {"ok": False, "error": "No account is picked here."}
+    if not trader._send_lock.acquire(timeout=5):
+        return {"ok": False, "error": "An order action is running. Try again in a few seconds."}
+    handed = False
+    try:
+        busy, waiting = poller.store.pending_duties()
+        busy += [f"{s}: close / partial / add with no final answer yet" for s in trader.unresolved_symbols()]
+        if busy:
+            return {"ok": False, "error": "Not now, the app is in the middle of this for the current account: "
+                    + "; ".join(busy) + ". Nothing changed."}
+        if waiting and not body.get("confirm_pending"):
+            return {"ok": False, "needs_confirm": True, "pending": waiting,
+                    "error": "While the app runs on the other account, it stops doing this for the current one: "
+                    + "; ".join(waiting) + "."}
+        SWITCH["busy"] = True
+        if a is not None:
+            from .store import db_for, seed_settings
+            num = str(a.get("accountNumber") or "").replace("-", "")
+            last4 = num[-4:] if len(num) >= 4 and num[-4:].isdigit() else ""
+            target = db_for(a["hashValue"], last4)
+            if target != poller.store.path:
+                seed_settings(target, poller.store.path, a["hashValue"], last4)
+        if trader.armed:
+            trader.arm(False, f"account switch to {label}")
+        if a is not None:
+            schwab.save_choice(a["hashValue"], last4)
+        else:
+            schwab.clear_choice()
+        poller.stop()
+        log.warning("account switch to %s: restarting", label)
+        threading.Thread(target=_restart, name="account-restart", daemon=True).start()   # keeps the lock: no sends
+        handed = True
+        return {"ok": True, "label": label, "message": f"Switching to {label}: the app restarts, back in a few seconds."}
+    except Exception as e:
+        log.exception("account switch failed")
+        return {"ok": False, "error": f"Could not switch ({type(e).__name__}: {e}). The pick was not changed."[:300]}
+    finally:
+        if not handed:
+            SWITCH["busy"] = False
+            trader._send_lock.release()
+
+
+@app.post("/api/account/switch")
+async def account_switch(request: Request):
+    """Switch to another account of the same login. Holds the order lock to the end (nothing can be sent),
+    refuses while the app is mid-way through something for this account, names what it stops doing for it,
+    disarms, saves the pick, starts that account's own data file, then restarts the whole app so nothing of
+    the old account stays in memory; every window still on the old account is refused until it reloads."""
+    _guard(request)
+    body = await request.json()
+    return await run_in_threadpool(_switch, body if isinstance(body, dict) else {})
+
+
+@app.post("/api/account/clear")
+async def account_clear(request: Request):
+    """Forget the header pick (back to the first linked account) and restart: the way out when the picked
+    account is no longer in the login."""
+    _guard(request)
+    body = await request.json()
+    return await run_in_threadpool(_switch, body if isinstance(body, dict) else {}, True)
+
+
+def _restart() -> None:
+    """Start the app again in a fresh process (same command), then end this one. Windows: a detached copy
+    that waits for the port, then this process exits. Elsewhere: exec in place (same process id, same
+    terminal, Ctrl+C still works)."""
+    time.sleep(0.8)                      # let the answer reach the page
+    for fn in getattr(app.state, "on_stop", []):     # what a clean shutdown says (Watch: "alerts are off")
+        try:
+            fn()
+        except Exception:
+            log.exception("shutdown hook failed")
+    args = [sys.executable, *[f"-X{k}" if v is True else f"-X{k}={v}" for k, v in sys._xoptions.items()],
+            "-m", "companion", *sys.argv[1:]]
+    os.environ["EDGE_RESTART_WAIT"] = "1"
+    root = str(Path(__file__).resolve().parent.parent)
+    try:
+        if os.name == "nt":
+            base = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            for flags in (base | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0), base):
+                try:          # out of a job that kills its children when the parent ends, where allowed
+                    subprocess.Popen(args, cwd=root, creationflags=flags, close_fds=True, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+                except OSError:
+                    if flags == base:
+                        raise
+            logging.shutdown()
+            os._exit(0)
+        os.chdir(root)
+        logging.shutdown()
+        os.execv(sys.executable, args)
+    except Exception:
+        log.exception("restart failed: start the app again by hand")
+        os._exit(1)
 
 
 @app.post("/api/ui/select")
@@ -683,5 +860,16 @@ def main() -> None:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("companion").info("Edge Trader %s starting (pid %s)%s", __version__, os.getpid(),
                                         " in DEMO mode" if DEMO else "")
+    if os.environ.pop("EDGE_RESTART_WAIT", None):
+        import socket
+        for _ in range(60):              # after an account switch: the old process may still hold the port
+            with socket.socket() as sk:
+                if os.name != "nt":      # TIME_WAIT from the old process must not count as "in use"
+                    sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sk.bind(("127.0.0.1", PORT))
+                    break
+                except OSError:
+                    time.sleep(0.5)
     # One process, no reload: exactly one poller.
     uvicorn.run(app, host="127.0.0.1", port=PORT, workers=1, log_level="warning")

@@ -25,3 +25,18 @@ def _spread_desk_on_fixture_day(monkeypatch):
     except ImportError:          # a build without the spreads package
         return
     monkeypatch.setattr(spread_desk, "datetime", _FixtureDay)
+
+
+import os as _os
+
+_os.environ.pop("SCHWAB_ACCOUNT", None)     # a developer's own setting never picks the tests' data file
+
+
+@pytest.fixture(autouse=True)
+def _no_real_account_choice(tmp_path, monkeypatch):
+    """Tests never read or write the real data/account_choice.json (the header account menu's pick), and
+    the many endpoint tests that predate the account token do not have to send it (tests/test_account_switch.py
+    checks the token itself)."""
+    from companion import schwab
+    monkeypatch.setattr(schwab, "_choice_file", lambda: tmp_path / "account_choice.json")
+    monkeypatch.setenv("EDGE_ACCOUNT_TOKEN_OPTIONAL", "1")

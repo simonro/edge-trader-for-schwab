@@ -929,7 +929,7 @@
       let l;
       try { l = JSON.parse(P.io || ""); } catch (err) { say("That is not a pad layout (it must be the text an Export gives).", "bad"); return; }
       try {
-        const r = await fetch("/api/pad/check", {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1"}, body: JSON.stringify(l)});
+        const r = await fetch("/api/pad/check", {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1", "X-Edge-Account": window.EDGE_ACCT || ""}, body: JSON.stringify(l)});
         const j = await r.json();
         if (!r.ok) { say(`Not imported: ${j.detail || "the layout is not valid"}.`, "bad"); return; }
         P.draft = {version: 1, cols: j.cols, buttons: j.buttons, rows: j.rows || []}; P.tok = null;
@@ -942,7 +942,7 @@
     }
     else if (a === "save") {
       try {
-        const r = await fetch("/api/pad/layout", {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1"}, body: JSON.stringify(P.draft)});
+        const r = await fetch("/api/pad/layout", {method: "POST", headers: {"Content-Type": "application/json", "X-Companion": "1", "X-Edge-Account": window.EDGE_ACCT || ""}, body: JSON.stringify(P.draft)});
         const j = await r.json();
         if (!r.ok) { say(`Not saved: ${j.detail || "the layout is not valid"}.`, "bad"); return; }
         P.layout = j; P.rev = j.rev; openEditor(false); say("Layout saved.", "ok"); return;

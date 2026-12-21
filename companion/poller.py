@@ -80,6 +80,7 @@ class Poller:
         self.store = store or Store()
         self.client = None
         self.account_hash: str | None = None
+        self.linked: list[dict] = []      # the login's accounts, for the header menu (never sent whole to the page)
         self.linked_count = 0             # linked accounts: the header names the account only when there are several
         self._fatal_account_error: bool = False
         self.account: dict | None = None
@@ -225,6 +226,7 @@ class Poller:
             self.client = None   # retry discovery next time; never poll without an account
             self.status = "could not list linked accounts"
             return False
+        self.linked = [a for a in accts if isinstance(a, dict)]   # the header menu lists these (last 4 only)
         if not schwab.configured_account() and not (isinstance(accts[0], dict) and accts[0].get("hashValue")):
             self.client = None   # a bad answer, not a setting: retry discovery next time
             self.status = "could not list linked accounts"
@@ -819,6 +821,7 @@ class Poller:
             try:
                 if self.client is None:
                     if self._fatal_account_error:
+                        self._publish_status()
                         self._stop.wait(60)
                         continue
                     if not self._connect():

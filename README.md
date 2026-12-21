@@ -341,7 +341,7 @@ folder across, run `setup.bat` once, then `launch.bat`.
 | `SCHWAB_APP_KEY`, `SCHWAB_APP_SECRET` | Your Schwab app (required). |
 | `SCHWAB_CALLBACK_URL` | Must match your app's callback URL. Default `https://127.0.0.1`. |
 | `SCHWAB_TOKENS_DB` | Where Schwabdev keeps the tokens. Default `~/.schwabdev/tokens.db`. |
-| `SCHWAB_ACCOUNT` | Which linked Schwab account to use (last 4 digits, full number, or hashValue). Default: the first account. |
+| `SCHWAB_ACCOUNT` | Pins one linked Schwab account (last 4 digits, full number, or hashValue). Leave it out to pick the account in the app's header menu instead. Default: the first account. |
 | `SCHWAB_ENV_FILE` | Read the keys from another app's `.env`, to share one Schwab sign-in between apps. |
 | `COMPANION_PORT` | The local port. Default `8770`. |
 | `EDGE_TRADER_NO_UPDATE_CHECK` | `1` turns off the daily check for a newer release. |
@@ -350,6 +350,15 @@ folder across, run `setup.bat` once, then `launch.bat`.
 
 ## Good to know
 
+- **Several Schwab accounts:** when your Schwab login covers more than one account, click the account
+  in the header to switch. The app disarms trading and restarts on that account; each account keeps its
+  own history file in `data/` (`companion.db` for the one you used first, `companion-<last 4>.db` for the
+  others), and a new one starts with your Pad layout, chart layouts and alert settings. Open windows reload
+  themselves, and a window still showing the old account cannot send anything. The switch waits while the
+  app is in the middle of an order, and tells you first what it stops doing for the account you leave (a
+  Keep working stop put-back, Auto B/E, a spread stop that sends). If an account is missing from the menu,
+  sign in again (header Login) and tick every account at Schwab. `SCHWAB_ACCOUNT` in `.env` turns the menu
+  off and pins that account.
 - **Futures:** Schwab's API reports futures fills but not futures positions or orders, so Edge Trader
   shows futures realized P&L only and cannot trade futures.
 - **Options:** single calls and puts, bought or sold to open from the ticket and managed like stocks

@@ -12,12 +12,113 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB = Path(__file__).resolve().parent.parent / "data" / "companion.db"
+DATA = Path(__file__).resolve().parent.parent / "data"
+DB = DATA / "companion.db"
+# Settings that belong to the user, not to an account: a new account's file starts with them (Pad layout,
+# chart layouts, Watch, UI). Everything else (account binding, arming, tickets, journal picks) stays per account.
+SHARED_SETTINGS_SKIP = ("account_hash", "account_last4", "journal", "trading_", "journal_overrides", "chart_closes")
+
+
+def _owner(path: Path) -> tuple[str, str] | None:
+    """(account hash, account number or last 4) a data file belongs to, read without changing it;
+    None when it is not bound to an account yet. Raises sqlite3.Error when it cannot be read."""
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        row = con.execute("select value from settings where key='account_hash'").fetchone()
+        l4 = con.execute("select value from settings where key='account_last4'").fetchone()
+        try:
+            snap = con.execute("select payload from position_snapshots order by rowid desc limit 1").fetchone()
+        except sqlite3.Error:
+            snap = None
+    finally:
+        con.close()
+    num = ""
+    if snap:
+        try:
+            num = str((json.loads(snap[0]).get("securitiesAccount") or {}).get("accountNumber") or "")
+        except ValueError:
+            num = ""
+    num = num.replace("-", "").strip() or (l4[0] if l4 else "")
+    return (row[0], num) if row else None
+
+
+def _matches(selector: str, owner: tuple[str, str]) -> bool:
+    h, num = owner
+    digits = selector.replace("-", "")
+    return selector == h or (digits.isdigit() and bool(num) and (
+        num == digits or (len(digits) == 4 and num.endswith(digits))
+        or (len(num) == 4 and digits.endswith(num))))       # only the last 4 known (no snapshot yet)
+
+
+def db_for(selector: str, last4: str = "") -> Path:
+    """The data file of one account. No selector (the first linked account): data/companion.db, as before.
+    Otherwise the file already bound to that account, found by reading every data/companion*.db (so the same
+    account always gets the same file however it was picked, and existing installs keep their history);
+    none: a new data/companion-<last 4>.db, with -2, -3 ... when that name is taken by another account.
+    A data file that cannot be read refuses (RuntimeError) instead of risking a second file for one account."""
+    sel = (selector or "").strip()
+    if not sel:
+        return DB
+    files = ([DB] if DB.exists() else []) + sorted(p for p in DATA.glob("companion-*.db") if p != DB)
+    unreadable, hits = [], []
+    for p in files:
+        try:
+            own = _owner(p)
+        except sqlite3.Error:
+            unreadable.append(p.name)
+            continue
+        if own and _matches(sel, own):
+            hits.append(p)
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        raise RuntimeError(f"several data files match this account ({', '.join(p.name for p in hits)}): "
+                           "keep one, move the others out of data/")
+    if unreadable:
+        raise RuntimeError(f"cannot read {', '.join(unreadable)}: close any program that has it open, then start again")
+    digits = sel.replace("-", "")
+    key = last4 if (last4 or "").isdigit() and len(last4) == 4 else (digits[-4:] if digits.isdigit() else "")
+    key = key or "".join(ch for ch in sel if ch.isalnum())[:12]
+    path, n = DATA / f"companion-{key}.db", 2
+    try:
+        if path.exists() and _owner(path) is None:    # not bound to any account yet: it was made for this one
+            return path
+    except sqlite3.Error:
+        pass
+    while path.exists():                      # taken by another account (it did not match above)
+        path, n = DATA / f"companion-{key}-{n}.db", n + 1
+    return path
+
+
+def seed_settings(new: Path, source: Path = DB, account_hash: str = "", last4: str = "") -> None:
+    """A new account file starts with the user's own settings from the file in use before (never the
+    account's): copied once, only into a file that does not exist yet, built aside and then renamed so a
+    failure never leaves a half-made file."""
+    if new.exists() or not source.exists() or new == source:
+        return
+    src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    try:
+        rows = src.execute("select key, value from settings").fetchall()
+    finally:
+        src.close()
+    keep = [(k, v) for k, v in rows if not any(k == p or (p.endswith("_") and k.startswith(p)) for p in SHARED_SETTINGS_SKIP)]
+    tmp = new.with_name(new.name + ".new")
+    tmp.unlink(missing_ok=True)
+    st = Store(tmp)
+    for k, v in keep:
+        st.set_setting(k, v)
+    if account_hash:            # made for this account: bound now, so the restart finds it (db_for)
+        st.set_setting("account_hash", account_hash)
+        if (last4 or "").isdigit() and len(last4) == 4:
+            st.set_setting("account_last4", last4)
+    st.close()
+    os.replace(tmp, new)
 
 SCHEMA = """
 create table if not exists transactions (
@@ -74,11 +175,37 @@ def _hash(obj) -> str:
 
 class Store:
     def __init__(self, path: Path = DB):
+        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._con = sqlite3.connect(path, check_same_thread=False)
         self._con.executescript(SCHEMA)
         self._lock = threading.Lock()
         self._last_positions_hash: str | None = None
+
+    def pending_duties(self) -> tuple[list[str], list[str]]:
+        """What this app is doing for this account by itself right now: (in flight, waiting). An account
+        switch refuses while anything is in flight and names what is waiting (it stops while the app runs
+        on the other account)."""
+        busy, waiting = [], []
+        q = [("select symbol, state from rest_rebuild where state in ('PENDING','SENDING')",
+              "stop put back when its Keep working limit fills"),
+             ("select symbol, state from auto_be where state in ('PENDING','SENDING')", "Auto B/E at +1R"),
+             ("select s.underlying, case when t.fired_at is not null then 'SENDING' else 'PENDING' end from spread_stops t "
+              "join spreads s on s.spread_id = t.spread_id where t.send = 1 and t.sent_at is null and s.state = 'OPEN'",
+              "spread stop that sends when hit")]
+        with self._lock:
+            for sql, what in q:
+                try:
+                    rows = self._con.execute(sql).fetchall()
+                except sqlite3.Error:            # a build without that feature
+                    continue
+                for sym, state in rows:
+                    (busy if state == "SENDING" else waiting).append(f"{sym}: {what}")
+        return busy, waiting
+
+    def close(self) -> None:
+        with self._lock:
+            self._con.close()
 
     def _upsert(self, table: str, vtable: str, key: str, key_val, extra: dict, payload) -> None:
         h = _hash(payload)
@@ -204,13 +331,18 @@ class Store:
     def check_or_bind_account(self, account_hash: str, account_number: str = "") -> str | None:
         """Bind this DB to one Schwab account; return an error string if it already belongs to another."""
         mismatch = (
-            "account mismatch: data/companion.db belongs to a different Schwab account "
-            "(back up or delete data/companion.db to switch accounts)"
+            f"account mismatch: data/{self.path.name} belongs to a different Schwab account "
+            f"(pick the account in the header menu, or back up and remove data/{self.path.name})"
         )
+        last4 = (account_number or "").replace("-", "").strip()[-4:]
         with self._lock, self._con:
             row = self._con.execute("select value from settings where key='account_hash'").fetchone()
             if row:
-                return None if row[0] == account_hash else mismatch
+                if row[0] != account_hash:
+                    return mismatch
+                if last4.isdigit():      # lets db_for find this file by last 4 digits later
+                    self._con.execute("insert or replace into settings values ('account_last4', ?)", (last4,))
+                return None
             # Upgrade safety: inspect prior snapshots or history before binding an existing DB.
             snap = self._con.execute("select payload from position_snapshots order by rowid desc limit 1").fetchone()
             if snap:
@@ -227,6 +359,8 @@ class Store:
                     if self._con.execute(f"select 1 from {tbl} limit 1").fetchone():
                         return mismatch
             self._con.execute("insert or replace into settings values ('account_hash', ?)", (account_hash,))
+            if last4.isdigit():
+                self._con.execute("insert or replace into settings values ('account_last4', ?)", (last4,))
             return None
 
     def insert_ticket(self, t: dict) -> bool:
