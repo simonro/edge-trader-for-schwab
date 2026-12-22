@@ -798,7 +798,7 @@
     const ws = $("workspace");
     // A companion spread's workbench: the entry is the spread's own, keyed on its fills (first entry
     // fill first), so the same spread's Closed today row opens the same entry.
-    const spid = ws?.querySelector(".sp-work")?.dataset.spid;
+    const spid = ws?.querySelector("[data-spid]")?.dataset.spid;
     const sp = spid ? (st.spreads || []).find(x => x.spread_id === spid) : null;
     const row = !J.status?.configured ? null
       : sp ? (Array.isArray(sp.fill_ids) ? {symbol: sp.underlying, display: `${sp.underlying} spread`, fill_ids: sp.fill_ids} : null)
@@ -865,6 +865,7 @@
   // ---- hook into the page's render ----------------------------------------------------------
   const pageRender = render;
   render = function (st) {
+    if (renderHeld()) return;
     pageRender(st);
     try { paintClosed(); } catch (e) { console.error("journal", e); }
     // After every wrapper has run (a spread workbench may replace the position's), so the panel

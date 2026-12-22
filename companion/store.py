@@ -3,20 +3,25 @@
 v1 only displays; v2 coaching needs history, so we keep evidence now:
 - transactions and orders by their broker ids, with a new version row whenever
   the payload changes (corrections, status changes) instead of overwriting;
-- position snapshots only when they change;
-- quotes for open / ordered symbols on every quote poll (price path for
-  sampled MFE/MAE later);
-- one row per API request (endpoint, timing, outcome).
+- position snapshots when a position changes (symbol, quantity, average price), else every 5 minutes;
+- quotes for open / ordered symbols whenever they changed (price path for sampled MFE/MAE later);
+- one row per API request of an action, and per FAILED request of the poller.
+The file runs in WAL mode: a program reading it never makes a write here wait.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+log = logging.getLogger("companion.store")
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 DB = DATA / "companion.db"
@@ -79,7 +84,7 @@ def db_for(selector: str, last4: str = "") -> Path:
         return hits[0]
     if len(hits) > 1:
         raise RuntimeError(f"several data files match this account ({', '.join(p.name for p in hits)}): "
-                           "keep one, move the others out of data/")
+                           "keep one, move the others (with their -wal and -shm files) out of data/")
     if unreadable:
         raise RuntimeError(f"cannot read {', '.join(unreadable)}: close any program that has it open, then start again")
     digits = sel.replace("-", "")
@@ -177,10 +182,31 @@ class Store:
     def __init__(self, path: Path = DB):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._con = sqlite3.connect(path, check_same_thread=False)
+        self._con = sqlite3.connect(path, check_same_thread=False, timeout=10)
+        try:
+            self._con.execute("pragma journal_mode=wal")
+        except sqlite3.Error as e:       # another program has the file open right now: next start tries again
+            log.warning("data file not switched to WAL: %s", e)
         self._con.executescript(SCHEMA)
         self._lock = threading.Lock()
         self._last_positions_hash: str | None = None
+        self._last_positions_at = 0.0
+        self._last_quote: dict[str, tuple] = {}
+        self._late_actions: list[tuple] = []     # action rows the file did not take yet (see log_action)
+        self._late_states: list = []             # state changes the file did not take yet (see keep_trying)
+        self._late_file = Path(str(path) + ".late")
+        try:                                     # rows an earlier run could not write before it ended
+            if self._late_file.exists():
+                for line in self._late_file.read_text(encoding="utf-8").splitlines():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:           # a line cut short by a crash
+                        continue
+                    if isinstance(row, list) and len(row) == 6:
+                        self._late_actions.append(tuple(row))
+                self.flush_late()
+        except OSError as e:
+            log.error("late action file not read: %s", e)
 
     def pending_duties(self) -> tuple[list[str], list[str]]:
         """What this app is doing for this account by itself right now: (in flight, waiting). An account
@@ -251,44 +277,119 @@ class Store:
                                      (since,)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    POSITIONS_EVERY = 300.0
+
     def save_positions(self, account: dict) -> None:
-        h = _hash(account)
-        if h == self._last_positions_hash:
+        # Market values change with every read; what is held does not. A new row for each change in what is
+        # held, and one every POSITIONS_EVERY seconds for the values.
+        sa = account.get("securitiesAccount") or {}
+        h = _hash([sa.get("accountNumber")] + sorted(
+            [str((p.get("instrument") or {}).get("symbol")), p.get("longQuantity"), p.get("shortQuantity"),
+             p.get("averagePrice")] for p in sa.get("positions") or []))
+        if h == self._last_positions_hash and time.monotonic() - self._last_positions_at < self.POSITIONS_EVERY:
             return
         with self._lock, self._con:
             self._con.execute("insert into position_snapshots values (?,?,?)",
                               (now_iso(), h, json.dumps(account)))
-        self._last_positions_hash = h
+        self._last_positions_hash, self._last_positions_at = h, time.monotonic()
 
     def save_quotes(self, quotes: dict[str, dict]) -> None:
         ts = now_iso()
         rows = []
         for sym, q in quotes.items():
             qq = q.get("quote") or {}
-            rows.append((ts, sym, qq.get("bidPrice"), qq.get("askPrice"), qq.get("lastPrice"),
-                         qq.get("mark"), qq.get("totalVolume"), str(qq.get("quoteTime") or "")))
+            vals = (qq.get("bidPrice"), qq.get("askPrice"), qq.get("lastPrice"),
+                    qq.get("mark"), qq.get("totalVolume"), str(qq.get("quoteTime") or ""))
+            if self._last_quote.get(sym) == vals:
+                continue                         # the very same quote again: nothing new to keep
+            rows.append((sym, vals))
+        if not rows:
+            return
         with self._lock, self._con:
-            self._con.executemany("insert into quotes values (?,?,?,?,?,?,?,?)", rows)
+            self._con.executemany("insert into quotes values (?,?,?,?,?,?,?,?)", [(ts, s, *v) for s, v in rows])
+        self._last_quote.update(rows)
 
     def log_request(self, endpoint: str, started: str, ok: bool, http: int | None, error: str | None) -> None:
-        with self._lock, self._con:
-            self._con.execute("insert into requests values (?,?,?,?,?,?)",
-                              (endpoint, started, now_iso(), int(ok), http, error))
+        """Never raises: it runs right after a request, and an order Schwab has already taken must not be
+        read as "no answer" because this file was busy."""
+        try:
+            with self._lock, self._short_wait(), self._con:
+                self._con.execute("insert into requests values (?,?,?,?,?,?)",
+                                  (endpoint, started, now_iso(), int(ok), http, error))
+        except sqlite3.Error as e:
+            log.error("request log not written (%s, HTTP %s): %s", endpoint, http, e)
 
     # ---- order tickets (the only records of what the companion sent) ----
 
+    @contextmanager
+    def _short_wait(self):
+        """A log row waits 0.2 s for a busy file, not 10: many are written between a partial's fill and its
+        new stop, and that stop must not wait for them. Call with the lock held."""
+        self._con.execute("pragma busy_timeout=200")
+        try:
+            yield
+        finally:
+            self._con.execute("pragma busy_timeout=10000")
+
+    def keep_trying(self, fn, *args, **kw) -> None:
+        """A state change made around an order: never raises. What the file does not take now is written by
+        the poller's flush_late, in order."""
+        try:
+            if not self._late_states:
+                fn(*args, **kw)
+                return
+        except sqlite3.Error as e:
+            log.error("state not written yet (%s %s): %s", fn.__name__, args, e)
+        self._late_states.append((fn, args, kw))
+
+    def flush_late(self) -> None:
+        """Write what the file did not take earlier (the poller calls it every turn; never raises)."""
+        if self._late_actions:
+            with self._lock:
+                self._write_late()
+        while self._late_states:
+            fn, args, kw = self._late_states[0]
+            try:
+                fn(*args, **kw)
+            except sqlite3.Error:
+                return
+            self._late_states.pop(0)
+
+    def _write_late(self) -> bool:
+        try:
+            with self._short_wait(), self._con:
+                self._con.executemany("insert into actions values (?,?,?,?,?,?)", self._late_actions)
+        except sqlite3.Error as e:
+            log.error("action log not written yet (%d rows): %s", len(self._late_actions), e)
+            return False
+        self._late_actions.clear()
+        try:
+            self._late_file.unlink(missing_ok=True)
+        except OSError as e:
+            log.error("late action file not removed: %s", e)
+        return True
+
     def log_action(self, kind: str, symbol: str | None, order_id: int | None, status: str,
                    detail: str | None = None) -> None:
-        with self._lock, self._con:
-            self._con.execute("insert into actions values (?,?,?,?,?,?)",
-                              (now_iso(), kind, symbol, order_id, status, (detail or "")[:1000]))
+        """Never raises (it is called in the middle of an order action). A row the file does not take now is
+        kept in memory and in a small file beside the data file (a restart must not forget an open outcome),
+        counted by actions_since (it still blocks), and written as soon as the data file takes it."""
+        with self._lock:
+            row = (now_iso(), kind, symbol, order_id, status, (detail or "")[:1000])
+            self._late_actions.append(row)
+            if not self._write_late():
+                try:
+                    with open(self._late_file, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(row) + "\n")
+                except OSError as e:
+                    log.error("late action file not written (%s %s %s): %s", kind, symbol, status, e)
 
     def actions_since(self, iso_utc: str) -> list[dict]:
         with self._lock:
             cur = self._con.execute("select created, kind, symbol, order_id, status, detail from actions "
                                     "where created >= ? order by created", (iso_utc,))
             cols = [c[0] for c in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
+            return [dict(zip(cols, r)) for r in cur.fetchall() + [a for a in self._late_actions if a[0] >= iso_utc]]
 
     # ---- watch alerts (companion/watch): a log of what fired; nothing here is an order ----
 
@@ -332,7 +433,7 @@ class Store:
         """Bind this DB to one Schwab account; return an error string if it already belongs to another."""
         mismatch = (
             f"account mismatch: data/{self.path.name} belongs to a different Schwab account "
-            f"(pick the account in the header menu, or back up and remove data/{self.path.name})"
+            f"(pick the account in the header menu, or back up and remove data/{self.path.name} with its -wal and -shm files)"
         )
         last4 = (account_number or "").replace("-", "").strip()[-4:]
         with self._lock, self._con:
@@ -479,6 +580,20 @@ class Store:
                 + (" and state=?" if only_from else ""),
                 (state, (detail or "")[:1000] or None, now_iso(), ticket_id) + ((only_from,) if only_from else ()))
         return cur.rowcount == 1
+
+    def expire_auto_be(self, before: str) -> list[str]:
+        """Tickets of an earlier day that never moved their stop: they cannot any more (the ticket's 1R is
+        read from today's orders only), so they end as SKIPPED."""
+        with self._lock, self._con:
+            rows = self._con.execute("select ticket_id from auto_be where state='PENDING' and created<?",
+                                     (before,)).fetchall()
+            self._con.execute("update auto_be set state='SKIPPED', detail='the day of the ticket ended', updated=? "
+                              "where state='PENDING' and created<?", (now_iso(), before))
+        return [r[0] for r in rows]
+
+    def auto_be_sending(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return self._con.execute("select ticket_id, symbol from auto_be where state='SENDING'").fetchall()
 
     def link_auto_be(self, symbol: str, order_id: int, since: str) -> list[str]:
         """An exit order the companion itself rebuilt (new target, partial, set stop) carries on

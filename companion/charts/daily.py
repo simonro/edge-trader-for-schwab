@@ -67,6 +67,12 @@ class DailyStore:
         with self._lock:
             return [k for k, s in self._syms.items() if not s.seeded]
 
+    def first_read_waiting(self) -> bool:
+        """True while a D or W chart has no daily candles yet and may be asked for now."""
+        with self._lock:
+            now = self._mono()
+            return any(not s.seeded and (s.tried_at is None or now - s.tried_at >= RETRY) for s in self._syms.values())
+
     def want(self) -> str | None:
         """The symbol whose daily history should be read next, or None."""
         with self._lock:

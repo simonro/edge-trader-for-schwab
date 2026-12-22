@@ -1,5 +1,6 @@
-// Cockpit layout for Edge Trader: the main page's only layout since 1.4.0 (the floating Entry and
-// Manage windows keep their compact view).
+// Cockpit layout for Edge Trader: the main page's layout since 1.4.0 (the floating Entry and
+// Manage windows keep their compact view), and "One screen" (2026-12-21), a second view of the same page:
+// the chart takes the ladder's place, the header is one row, warnings sit on their trade.
 // It changes how the page looks, never what an order does: every order button here is the page's
 // own actionBtn (same data-key, same click handler, same server path and checks). Dragging a
 // ladder line only fills the same price box the Classic Move stop / Set target uses; nothing is
@@ -10,6 +11,43 @@
   window.COCKPIT_ON = () => ON;
 
   document.body.classList.toggle("layout-cockpit", ON);
+
+  // ---- One screen: a switch in the header, remembered per browser ---------------------------
+  // It only moves things: same buttons, same boxes, same handlers. The header becomes blocks side
+  // by side: arm switch, the day's numbers, status, what needs attention, the tools, the clock with connection and session.
+  let ONE = ON && ls("layoutOne") === "1";
+  window.ONE_ON = () => ONE;
+  const MOVED = [["arm-chip", $("arm-chip")], ["stats", document.querySelector(".stats")], ["clock", $("clock")], ["alerts", $("rail-alerts")],
+    ["health", $("health")], ["mkt", $("mkt-state")], ["need", $("one-need")]]
+    .map(([k, el]) => { const mark = document.createComment(k); el.before(mark); return {k, el, mark}; });
+  $("one-act").insertAdjacentHTML("afterend", `<div id="one-now" class="only-main"></div>`);    // clock, connection, session
+  function applyLayout() {
+    document.body.classList.toggle("one", ONE);
+    for (const b of $("layout-seg").children) b.classList.toggle("on", (b.dataset.layout === "one") === ONE);
+    const at = k => MOVED.find(x => x.k === k).el;
+    if (ONE) { $("rail").before(at("arm-chip"), at("stats")); $("one-act").before(at("need")); $("one-act").append(at("alerts")); $("one-now").append(at("clock"), at("health"), at("mkt")); }
+    else { for (const x of MOVED) x.mark.after(x.el); $("one-need").textContent = ""; }
+  }
+  function sizeOne() {
+    if (ONE) document.body.style.setProperty("--one-top", Math.ceil(document.querySelector("main").getBoundingClientRect().top + window.scrollY) + "px");
+  }
+  if (ON) {
+    $("layout-seg").addEventListener("click", e => {
+      const b = e.target.closest("[data-layout]"); if (!b) return;
+      const on = b.dataset.layout === "one"; if (on === ONE) return;
+      cancelLD();                                  // a dragged line waiting for Send belongs to the ladder
+      ONE = on; ls("layoutOne", ONE ? "1" : "0");
+      applyLayout();
+      if (lastState) render(lastState);
+    });
+    $("one-need").addEventListener("click", () => {
+      const row = [...document.querySelectorAll("#daylist > .li[data-sel]")].find(r => r.dataset.sel === NEED_SEL);
+      if (row) row.click();                        // the same as a click on that trade
+      (row || $("attn")).scrollIntoView({block: "nearest"});
+    });
+    window.addEventListener("resize", sizeOne);
+    applyLayout();
+  }
 
   // ---- no stop by choice (server prefs, shared by every window) -----------------------------
   // Key "SYM|SIDE|QTY|OPENED": a new size, side or position is a new key, so the alarm comes back
@@ -103,11 +141,37 @@
     const {out, calm} = attnItems(st);
     pruneNostop(st);
     const n = (st.positions || []).length + (st.spreads || []).length;
+    if (ONE) { attnOnRows(el, out, calm); return; }
     if (!n && !out.length && !calm.length) { el.innerHTML = ""; el.className = "attn"; return; }
     el.className = "attn" + (out.some(x => x.lvl === "bad") ? " bad" : out.length ? " warn" : "");
     const item = x => `<span class="ai ${x.lvl || "calm"}"${x.sel ? ` data-sel="${x.sel}"` : ""}${x.dock ? ` data-dockgo="${x.dock}"` : ""}>${x.html}${x.btn ? " " + x.btn : ""}</span>`;
     el.innerHTML = `<span class="ah">${out.length ? `Needs attention <b>${out.length}</b>` : "No alerts"}</span>`
       + out.map(item).join("") + (calm.length ? `<span class="acalm">${calm.map(item).join("")}</span>` : "");
+  }
+  // One screen: a warning sits on its own trade in the list. One without a row there (a closed or hidden
+  // position, a ticket, a spread) stays in the bar under the header, so nothing goes unsaid.
+  // The header says WHAT needs attention: the whole line when it is one thing, else the names. A click opens the first one.
+  let NEED_SEL = null;
+  const plain = h => { const t = document.createElement("template"); t.innerHTML = h; return t.content.textContent.trim(); };
+  function needText(out, rows) {
+    const el = $("one-need"), first = out.find(x => x.sel && rows.has(x.sel));
+    NEED_SEL = first ? rows.get(first.sel).dataset.sel : null;
+    const names = [...new Set(out.map(x => plain(x.html.match(/<b>.*?<\/b>/)?.[0] || "")).filter(Boolean).map(n => n.split(" ")[0]))];
+    el.textContent = !out.length ? "" : out.length === 1 ? plain(out[0].html) : `${out.length} need attention${names.length ? ": " + names.join(", ") : ""}`;
+    el.title = out.map(x => plain(x.html)).join("\n") + (first ? "\nClick to open the first trade" : "");
+  }
+  function attnOnRows(el, out, calm) {
+    const rows = new Map([...document.querySelectorAll("#daylist > .li[data-sel]")].map(r => [esc(r.dataset.sel), r]));
+    const rest = [];
+    for (const x of [...out, ...calm]) {
+      const row = x.sel && rows.get(x.sel);
+      if (!row) { if (x.lvl) rest.push(x); continue; }
+      row.insertAdjacentHTML("beforeend", `<div class="one-flag ${x.lvl || "calm"}"><span>${x.html}</span>${x.btn || ""}</div>`);
+    }
+    needText(out, rows);
+    el.className = "attn" + (rest.some(x => x.lvl === "bad") ? " bad" : rest.length ? " warn" : "");
+    el.innerHTML = rest.length ? `<span class="ah">Needs attention</span>` + rest.map(x =>
+      `<span class="ai ${x.lvl}"${x.sel ? ` data-sel="${x.sel}"` : ""}${x.dock ? ` data-dockgo="${x.dock}"` : ""}>${x.html}${x.btn ? " " + x.btn : ""}</span>`).join("") : "";
   }
   document.addEventListener("click", e => {
     const b = e.target.closest("[data-nostop]");
@@ -350,6 +414,7 @@
     paintGhost(lad, p);
     const move = ev => { LD.price = Math.max(stepFor(p, v0), snap(p, v0 - (ev.clientY - y0) / k)); paintGhost(lad, p); };
     const up = () => {
+      renderFree();
       lad.removeEventListener("pointermove", move); lad.removeEventListener("pointerup", up); lad.removeEventListener("pointercancel", up);
       window.HOLD_WORKSPACE = false;
       if (LD.from != null && Math.abs(LD.price - LD.from) < stepFor(p, LD.price) / 2) LD = null;   // dropped where it was
@@ -440,7 +505,10 @@
     // A sent move clears its price box: the waiting line goes with it.
     if (LD && LD.sym === sym && !LD.dragging) {
       const box = LD.kind === "stop" ? MS_INPUT[sym] : TG_INPUT[sym];
-      if (!box) LD = null;
+      // (Not while that box is being typed in: a half-typed price must not move the line.)
+      const typing = document.activeElement?.classList?.contains("ms-input") && document.activeElement.dataset.symbol === sym;
+      if (typing) { /* the chip refuses to send while it differs from the box */ }
+      else if (!box) LD = null;
       else if (parseFloat(box) > 0 && Math.abs(parseFloat(box) - LD.price) > 1e-9) {
         // Typed in the box: the chip follows only an on-grid price (the server would round any other one).
         const v = parseFloat(box);
@@ -474,8 +542,116 @@
       </div>
     </div>`;
   }
+  // One screen's cards: Stop, Target, Partial, Add. The same buttons (key, action, values) and the same boxes as the
+  // page's rows (stopRow, targetRow, partialRow, addRow in index.html), only laid out in lines: a change there
+  // belongs here too. The send button of a typed price or size is the filled one.
+  function oneCards(p, sym, noR, open, tgtNote) {
+    const S = esc(sym), stock = p.asset_type === "EQUITY", tr = p.trail, armed = !!lastState?.trading?.armed;
+    const box = (cls, ph, v, mode) => `<input class="in ms-input${cls}" data-symbol="${S}" inputmode="${mode}" placeholder="${ph}" value="${esc(v || "")}">`;
+    const card = (cls, title, now, body, notes) => `<section class="ocard ${cls}"><div class="oh"><b>${title}</b><span class="now">${now}</span></div>
+      ${body.filter(Boolean).map(x => `<div class="ln">${x}</div>`).join("")}${notes.filter(Boolean).map(x => `<div class="onote">${x}</div>`).join("")}</section>`;
+    const seg = (name, vals, cur) => `<div class="seg">${vals.map(([v, t]) => `<button type="button" data-${name}="${v}" class="${cur === v ? "on" : ""}">${t}</button>`).join("")}</div>`;
+    const note = (t, amber) => t ? `<span class="${amber ? "amb" : ""}">${t}</span>` : "";
+
+    // One Day / GTC switch for the stop and the target together, shown on both cards like on the page's rows.
+    const last = stock ? `<span class="k" title="The stop and the target are one order: this is how long both last">Both last</span>${tifSeg(p, sym)}` : "";
+    // Stop
+    const be = actionBtn(`be:${sym}`, "Stop to B/E", "be", {symbol: sym}, "", false, "act");
+    const trailBtn = t => `<button type="button" class="btn act${TRAIL_OPEN[sym] ? " on" : ""}" data-trailopen="${S}">${t} ${TRAIL_OPEN[sym] ? "▴" : "▾"}</button>`;
+    const move = box("", "price", MS_INPUT[sym], "decimal") + actionBtn(`ms:${sym}`, p.stop_price == null && !tr ? "Set stop" : "Move stop", "move", {symbol: sym}, "", false, "act go");
+    const cover = `${qty(p.stop_qty || 0)}/${qty(p.qty)}`, panel = TRAIL_OPEN[sym] ? trailPanel(p, sym, noR) : "";
+    let stop;
+    if (tr) {
+      const dist = tr.link === "PERCENT" ? `${tr.offset}%` : `$${Number(tr.offset).toFixed(2)}`;
+      stop = card("stop", "Stop", `${tr.level != null ? `${tr.estimated ? "~" : ""}${px(tr.level)}` : "?"} <small>${cover}</small>`, [
+        `<span class="tbadge">TRAILING ${esc(dist)} · ${esc((tr.basis || "mark").toLowerCase())}</span>${trailBtn("Change")}`,
+        (tr.level != null ? actionBtn(`frz:${sym}`, `Freeze at ${px(tr.level)}`, "move", {symbol: sym, stop: tr.level}, "", false, "act") : "") + be, move, last],
+        [note(tr.estimated ? `Level estimated from best ${px(tr.best)}` : "")]) ;
+    } else {
+      const one = trailStartInfo(p, {unit: "R", value: 1, basis: "MARK"}), half = trailStartInfo(p, {unit: "R", value: 0.5, basis: "MARK"});
+      const loose = [one?.looser ? `1R at ${px(one.start)}` : "", half?.looser ? `0.5R at ${px(half.start)}` : ""].filter(Boolean);
+      const ab = p.auto_be, rr = p.rest_rebuild;
+      stop = card("stop", "Stop", p.stop_price != null ? `${px(p.stop_price)} <small>${cover}</small>` : `<small>none seen</small>`, [
+        be, `<span class="k">Trail</span>` + actionBtn(`trl1:${sym}`, "1R", "trail", {symbol: sym, unit: "R", value: 1, basis: "MARK"}, "", noR, "act")
+          + actionBtn(`trl05:${sym}`, "0.5R", "trail", {symbol: sym, unit: "R", value: 0.5, basis: "MARK"}, "", noR, "act") + trailBtn("More"), move, last],
+        [!ab ? "" : note(ab.state === "PENDING" ? `Auto B/E at ${px(ab.trigger)}` : ab.state === "SENDING" ? "Auto B/E sending" : ab.state === "DONE" ? "Auto B/E done" : `Auto B/E ${esc(ab.state.toLowerCase())}, see log`, ab.state === "PENDING" || ab.state === "FAILED"),
+         !rr ? "" : note(rr.state === "PENDING" ? `Stop ${esc(rr.stop)}${rr.target ? ` + target ${esc(rr.target)}` : ""} comes back when the limit fills` : rr.state === "SENDING" ? "Putting the stop back" : "", true),
+         loose.length && !TRAIL_OPEN[sym] ? note(`Looser than your stop: trail ${loose.join(", ")}`, true) : "",
+         noR ? note("Trail in R needs a companion entry: use More with $ or %.") : ""]);
+    }
+    stop = stop.replace("</section>", () => panel + "</section>");
+
+    // Target
+    const nT = (p.targets_all || []).length;
+    const target = card("target", "Target", nT || p.target_price != null ? esc(tgtNote) : "<small>none</small>", [
+      [1, 1.5, 2, 3].map(v => actionBtn(`tr${v}:${sym}`, `${v}R`, "target", {symbol: sym, r: v}, "", noR, "act")).join(""),
+      box(" tg-input", "price", TG_INPUT[sym], "decimal") + actionBtn(`tg:${sym}`, nT ? "Replace target" : "Set target", "target", {symbol: sym, custom: 1}, "", false, "act go"),
+      exitsBtn(p, sym), last],
+      [noR ? note("R needs a companion entry: type a price") : "",
+       note(pairHint(p))]);
+
+    // Partial
+    const pm = partMode(p), mkt = pm === "market", rest = !mkt && !!PT_REST[sym];
+    const at = `Limit at ${MODE_NAME[pm]}${stock ? offTxt(offOf("partial", PART_MODE)) : ""}`;
+    const part = card("partial", "Partial", `<small>of ${qty(p.qty)}</small>`, [
+      seg("pmode", rowModes(stock), pm) + (stock ? offBox("partial", PART_MODE) : ""),
+      [25, 50, 75, 100].map(v => actionBtn(`pt${v}:${sym}`, v === 100 ? "All" : `${v}%`, "partial", {symbol: sym, pct: v / 100}, "", false, "act" + (v === 100 ? " all" : ""))).join(""),
+      box(" pt-input", stock ? "shares" : "contracts", PT_INPUT[sym], "numeric") + actionBtn(`ptc:${sym}`, "Send partial", "partial", {symbol: sym, custom: 1}, "", false, "act go"),
+      mkt ? "" : `<label class="pt-rest${rest ? " on" : ""}" title="Off: a limit not filled in 3 s is cancelled and the rest goes at market. On: the limit stays working until it fills or you cancel it."><input type="checkbox" data-ptrest="${S}"${rest ? " checked" : ""}> Keep working</label>`],
+      [note(mkt ? "At market. All = Close." : rest ? `${at}, keeps working` : `${at}, then market after 3 s. All = Close.`),
+       rest ? `<span class="pt-warn">NO STOP while the limit works: Schwab cancels your stop and target when it enters. Until it fills only Close and Cancel orders work here. When it fills, the app puts the same stop (and target) back once on what is left, if there was a stop and the app is running; on All, or if the limit is cancelled, changed or expires, nothing is put back.</span>` : ""]);
+
+    // Add shares
+    const n = intOf(AD_INPUT[sym]);
+    const add = !stock ? "" : card("add", "Add shares", armed ? "" : "<small>entries off</small>", [
+      seg("amode", rowModes(true), ADD_MODE) + offBox("add", ADD_MODE),
+      seg("astop", [["price", "Keep stop"], ["risk", "Keep risk"]], ADD_STOP),
+      box(" ad-input", "shares", AD_INPUT[sym], "numeric") + actionBtn(`add:${sym}`, `Add${n > 0 ? " " + qty(n) : ""}`, "add", {symbol: sym}, "", !armed || !open, "act go")],
+      [`<span data-addest="${S}">${esc(addEstText(p, sym))}</span>`,
+       note(`${armed ? "" : "Arm entries first. "}${ADD_MODE === "market" ? "At market." : `Limit at ${MODE_NAME[ADD_MODE] || ADD_MODE}${offTxt(offOf("add", ADD_MODE))}, then market after 3 s.`} <b title="Schwab drops the stop and target when the add enters. When it fills, one OCO covers the full size and 1R is recalculated.">No stop while it fills.</b>`)]);
+    return `<div class="one-dock${stock ? "" : " three"}">${stop}${target}${part}${add}</div>`;
+  }
+  // One screen: the header line above the chart, the cards under it (cockpit.css puts the chart between them).
+  // The chart follows the last symbol typed or picked. When that is not the trade picked in the list, the title is
+  // the chart's symbol and the trade's own buttons are not drawn: Close under another symbol's name is a trap.
+  // back: {attr, name, note} of the picked trade; note: what must still be read about it (a failed or unclear result). The way back sits at the left, never where Close position will appear.
+  const symKey = s => String(s || "").toUpperCase().replace(/^\$/, "").replace("/", ".");
+  window.SAME_SYM = (a, b) => symKey(a) === symKey(b);
+  window.ONE_OTHER = (shows, back) => {
+    const all = lastState?.positions || [], held = all.find(x => SAME_SYM(x.symbol, shows) && x.asset_type !== "OPTION");
+    const opts = all.some(x => x.asset_type === "OPTION" && SAME_SYM(x.underlying, shows));
+    const go = (attr, text) => `<span class="btn" role="button" tabindex="0" ${attr}>${text}</span>`;
+    return `<div class="one-head one-other" data-shows="${esc(shows)}"><span class="sym">${esc(shows)}</span><span class="tag">Chart only</span>
+        ${held ? go(`data-sel="${esc(held.symbol)}"`, `Open your <i>${esc(shows)}</i> trade`) : ""}${back ? go(back.attr, `Back to ${esc(back.name)}`) : ""}
+        <div class="sub">${held ? `You hold ${esc(shows)}: open the trade to manage it.` : opts ? `You hold ${esc(shows)} options: pick them in Open trades.` : "No open trade picked for this symbol. Use New trade on the right."}</div>
+        ${back?.note ? `<div class="warnline"><b>${esc(back.name)}:</b> ${esc(back.note)}</div>` : ""}</div>`;
+  };
+  document.addEventListener("keydown", e => {
+    if ((e.key === "Enter" || e.key === " ") && e.target.matches?.(".one-other .btn")) { e.preventDefault(); e.target.click(); }
+  });
+  function oneWorkspace(p, st) {
+    const r = p.r, sym = p.symbol, noR = !r, open = !!lastState?.trading?.market_open;
+    const nOrders = (st.orders || []).filter(o => o.symbol === sym).length, nT = (p.targets_all || []).length;
+    const tgtNote = nT > 1 ? `${nT} targets, replaces all` : p.target_price != null ? `${px(p.target_price)}${r ? ` · ${((p.target_price - r.entry) * dirOf(p) / r.rps).toFixed(2)}R` : ""}` : "none";
+    const prot = byChoice(p) ? `<span class="tag">NO STOP BY CHOICE</span>` : protTag(p);
+    const shows = window.CHART_SHOWS;
+    const msg = POS_MSG[sym], away = shows && !SAME_SYM(shows, sym) && !SAME_SYM(shows, p.underlying);
+    // A trade with no chart of its own keeps its buttons: Back could never bring them up again.
+    if (away && window.CHART_OWN) return ONE_OTHER(shows, {attr: `data-sel="${esc(sym)}"`, name: p.display, note: msg && msg.cls !== "ok" ? msg.text : ""});
+    const other = away ? `<span class="tag est" title="This trade has no chart of its own here.">CHART SHOWS <i>${esc(shows)}</i></span>` : "";
+    return `<div class="one-head">
+        <span class="sym">${esc(p.display)}</span><span class="tag ${p.side.toLowerCase()}">${p.side} ${qty(p.qty)}</span>${prot}${p.held !== "INTRADAY" ? `<span class="tag">${p.held}</span>` : ""}${p.ledger === "MISMATCH" ? `<span class="tag est" title="Fill history does not match Schwab's quantity yet">ledger?</span>` : ""}${other}
+        <div class="sub">entry ${px(r ? r.entry : p.avg_price)} · 1R ${r ? `${px(r.rps)}<br>${money(r.rps * Math.abs(p.qty) * (p.multiplier || 1), false)}` : "<br>not set"} · at stop ${p.pnl_at_stop == null ? "unknown" : money(p.pnl_at_stop)}</div>
+        <span class="sp"></span>${partsHtml(p, r)}
+        <span class="vv"><span class="v num ${cls(p.open_pnl)}" title="Open P&amp;L">${money(p.open_pnl)}${pctS(p.open_pnl_pct)}</span>
+        <span class="v num ${r ? cls(r.live_r) : "mut small"}" title="Live R">${r ? fmtR(r.live_r) : "R not set"}</span></span>
+        <span class="ex">${actionBtn(`sc:${sym}`, `Cancel orders (${nOrders})`, "symcancel", {symbol: sym}, "", nOrders === 0, "danger")}
+        ${actionBtn(`cl:${sym}`, "Close position", "close", {symbol: sym}, "", !open, "danger-solid")}</span></div>
+      <div class="cw-body"><div class="one-ruler">${ruler(p)}</div>${oneCards(p, sym, noR, open, tgtNote)}
+        <div class="one-res">${resultBox(p, sym)}</div></div>`;
+  }
   const classicWorkspace = renderWorkspace;
-  renderWorkspace = (p, st) => (ON && p && !VIEW ? cockpitWorkspace(p, st) : classicWorkspace(p, st));
+  renderWorkspace = (p, st) => (ON && !p && !VIEW && ONE && window.CHART_SHOWS ? ONE_OTHER(CHART_SHOWS, null) : ON && p && !VIEW ? (ONE ? oneWorkspace(p, st) : cockpitWorkspace(p, st)) : classicWorkspace(p, st));
 
   // ---- spread ladder (Cockpit only) -----------------------------------------------------------
   // A companion vertical's net price per spread, from 0 to its width, at true spacing. spreads.js
@@ -720,6 +896,7 @@
     paintSplGhost(lad);
     const move = ev => { SLD.price = splSnap(v0 - (ev.clientY - y0) / k, step, wd); paintSplGhost(lad); };
     const end = keep => {
+      renderFree();
       lad.removeEventListener("pointermove", move); lad.removeEventListener("pointerup", up); lad.removeEventListener("pointercancel", abort);
       window.HOLD_WORKSPACE = false;
       const p = SLD.price; SLD = null;
@@ -791,6 +968,7 @@
   // ---- hook into the page's render (spreads.js wraps this one in turn) ------------------------
   const pageRender = render;
   render = function (st) {
+    if (renderHeld()) return;
     if (ON) try { splNoteFocus(); } catch (e) { /* focus is a convenience */ }
     pageRender(st);
     try {
@@ -798,6 +976,7 @@
       if (rev != null && rev !== NS_REV && NS_REV !== "loading") { NS_REV = "loading"; loadNostop(rev); }
       renderAttn(st);
       renderDock();
+      sizeOne();
       // The ladder is laid out in pixels: redraw once when its box size changes.
       const lad = document.querySelector("#workspace .ladder:not(.spl)");    // the spread ladder sizes itself (splAfter)
       if (lad && !LD?.dragging) {

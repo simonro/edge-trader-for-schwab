@@ -6,9 +6,9 @@
 <title>Edge Trader for Schwab</title>
 <link rel="icon" type="image/png" sizes="64x64" href="/icon.png?v=2">
 <link rel="icon" href="/favicon.ico?v=2" sizes="any">
-<!-- Inter (text) and JetBrains Mono (numbers). Offline, the page falls back to Segoe UI / Consolas. -->
+<!-- Inter (text) and JetBrains Mono (numbers); Geist for One screen. Offline, the page falls back to Segoe UI / Consolas. -->
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
   :root {
     --bg: #0b0e13; --panel: #12171e; --panel2: #0f141a; --raise-hi: #222c38;
@@ -192,6 +192,10 @@
   #daylist { flex: 1; min-height: 120px; }
   #workcol > #workspace { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   #workspace .work { flex: 1; }
+  /* The workbench changed its trade by itself: its order buttons wait 2 s (autoHeld). */
+  #workspace.autosel button.cx, #workspace.autosel button.spx { opacity: .4; }
+  #workspace.autosel .lock { background: rgba(214,165,43,.28); color: #ffe2a0; }
+  #workspace.autosel .lock::before { content: "Switched to"; font-weight: 600; color: var(--amber); }
   .li { padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
   .li:hover { background: #151b23; }
   .li.sel { background: rgba(76,141,255,.10); box-shadow: inset 4px 0 var(--blue); }
@@ -317,6 +321,7 @@
   .planbox .tot { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 5px; }
   .planbox .err { color: var(--red); }
   #t-go { height: 46px; font-size: 15px; width: 100%; }
+  .t-foot { display: contents; }
   #t-cancel { display: flex; flex-direction: column; gap: 6px; }
   #t-cancel .btn { width: 100%; height: 36px; }
   .tk-msg { font-size: 12px; min-height: 16px; }
@@ -395,6 +400,25 @@
   @media (max-width: 1299px) { main { grid-template-columns: 300px minmax(0, 1fr); } main > #ticket { grid-column: 1 / -1; } main > #ticket .tk { max-width: 760px; } }
   @media (max-width: 1150px) { main { grid-template-columns: 1fr; } .bottom { grid-template-columns: 1fr; } #daylist { flex: none; max-height: 300px; } .stats { grid-template-columns: 1fr 1fr; }
     header { flex-wrap: wrap; height: auto; padding: 6px 12px; row-gap: 6px; } .metrics { grid-template-columns: 1fr 1fr; } }
+.payoff{margin-top:6px;border:1px solid var(--line);border-radius:6px;padding:5px 6px 4px;background:var(--panel2, rgba(255,255,255,.02))}
+.payoff .pf-h{font-size:11.5px;margin-bottom:2px}
+.payoff svg{width:100%;height:104px;display:block}
+.payoff svg text{font-size:9px;fill:var(--muted);font-family:inherit}
+.payoff .pf-up{fill:rgba(38,201,113,.16)} .payoff .pf-dn{fill:rgba(240,72,90,.16)}
+.payoff .pf-line{fill:none;stroke-width:1.8;vector-effect:non-scaling-stroke}
+.payoff .pf-lu{stroke:#26c971} .payoff .pf-ld{stroke:#f0485a}
+.payoff .pf-zero{stroke:var(--muted);stroke-width:.8;opacity:.6;vector-effect:non-scaling-stroke}
+.payoff .pf-be{stroke:#e8a33d;stroke-width:1;vector-effect:non-scaling-stroke}
+.payoff{position:relative}
+.payoff .pf-tip{position:absolute;top:2px;transform:translateX(-50%);font-size:11px;padding:1px 6px;border-radius:4px;background:var(--panel,#111);border:1px solid var(--line);white-space:nowrap;pointer-events:none;display:none;z-index:2}
+.payoff:not(.hov) .pf-hl,.payoff:not(.hov) .pf-hd{display:none!important}
+.payoff.hov .pf-tip{display:block}
+.payoff .pf-hl{stroke:var(--text,#ddd);stroke-width:1;opacity:.5;vector-effect:non-scaling-stroke}
+.payoff .pf-hd{fill:#26c971} .payoff .pf-hd.neg{fill:#f0485a}
+.payoff svg{cursor:crosshair}
+.payoff .pf-now{stroke:#4aa3ff;stroke-width:1;stroke-dasharray:3 2;vector-effect:non-scaling-stroke}
+.payoff svg text.pf-nowt{fill:#4aa3ff}
+.payoff .pf-f{font-size:10.5px;margin-top:1px} .payoff .pf-nowk{color:#4aa3ff;font-weight:700}
 </style>
 <link rel="stylesheet" href="/cockpit.css">
 </head>
@@ -412,8 +436,9 @@
     <button type="button" class="pill" id="auth" title="Schwab sign-in time left. Click to sign in again (opens a window; about once a week)">auth</button>
   </div>
   <!-- Action row: only things you press. -->
-  <div class="hrow act">
+  <div class="hrow act" id="one-act">
     <h1>Edge Trader <span style="font-weight:500;color:var(--muted)">for Schwab</span></h1>
+    <span class="seg only-main" id="layout-seg" title="How the main page is laid out. Remembered in this browser; orders work the same in both."><button type="button" data-layout="cockpit">Cockpit</button><button type="button" data-layout="one">One screen</button></span>
     <button type="button" class="armchip armsw" id="arm-chip" title="Entries need arming; position actions do not">Entries disarmed</button>
     <span class="sp"></span>
     <span class="clock" id="clock"></span>
@@ -421,6 +446,7 @@
     <button type="button" class="btn sm ghost voice" id="voice" title="Spoken fills (open, add, partial, closed with P&amp;L), spread stops, and a warning 10 minutes before the close if day trades are still open. Market alerts have their own Alert voice button. Click to switch on/off; Shift+click to test."></button>
     <span class="only-main wgrp"><button type="button" class="btn sm ghost" data-open="entry" title="Small always-on-top window with the New trade ticket">Entry ⧉</button>
       <button type="button" class="btn sm ghost" data-open="manage" title="Small always-on-top window to manage the selected position">Manage ⧉</button></span>
+    <span class="one-need only-main" id="one-need"></span>
     <button type="button" class="btn sm ghost only-float" id="ontop" title="Keep this window on top of other windows">On top</button>
   </div>
 </header>
@@ -460,6 +486,7 @@
       <div class="optbox" id="t-optbox" style="display:none">
         <div class="fld"><span class="lbl">Expiry</span><div class="expchips" id="t-exp"><span class="mut" style="font-size:12px">Type the underlying.</span></div></div>
         <div class="seg full" id="t-pc"><button type="button" data-v="CALL" class="on">Calls</button><button type="button" data-v="PUT">Puts</button></div>
+        <div class="fld"><span class="lbl">Strikes</span><div class="seg full" id="t-nk" title="How many strikes around the money to list (All: every strike of the expiry)"><button type="button" data-v="10">10</button><button type="button" data-v="20">20</button><button type="button" data-v="40">40</button><button type="button" data-v="all">All</button></div></div>
         <div class="chain" id="t-chain"><div class="empty">Pick an expiry.</div></div>
         <div class="tk-name" id="t-optsel" style="margin-top:0"></div>
       </div>
@@ -493,9 +520,9 @@
       </div>
       <div class="fld" id="t-tiffld"><span class="lbl">Stop and target last</span><div class="seg full" id="t-tif"><button type="button" data-v="DAY" class="on" title="They end at today's close">Day</button><button type="button" data-v="GTC" title="Good till cancelled: they stay at Schwab overnight. The entry is always Day.">GTC (overnight)</button></div></div>
       <div class="planbox" id="t-calc"><span class="mut">Enter symbol, stop and risk.</span></div>
-      <button id="t-go" class="btn buy" type="button" disabled>Place trade</button>
+      <div class="t-foot"><button id="t-go" class="btn buy" type="button" disabled>Place trade</button>
       <div class="tk-msg" id="t-msg"></div>
-      <div id="t-cancel"></div>
+      <div id="t-cancel"></div></div>
       <div class="hint" id="t-hint"></div>
     </div>
   </section>
@@ -631,22 +658,69 @@ function ordered(st) {
 }
 // The workbench jumps to the newest position (the last trade entered) as soon as it shows up, so
 // a fresh entry is ready to manage. Not while typing in a price box, and never in a locked window.
-let NEWEST_SEEN = null;
+let NEWEST_SEEN = null, NEWEST_AT = "";
+// Positions that were already there when this page got its first full read, and the legs of spreads. Carried ones
+// often have no known open time, so the first dated position seen may well be a new fill: this tells them apart.
+let BASE = null;
+const baseKey = p => p.symbol + "|" + p.side;
+function noteBase(st, rows) {
+  const all = lastState?.positions || st.positions || [], shown = new Set(rows.map(baseKey));
+  const loading = !st.history_complete || !st.freshness?.account?.ok_at;
+  const start = !BASE || loading;
+  const now = new Set(all.map(baseKey));
+  BASE = new Set([...(BASE || [])].filter(k => now.has(k)));               // closed: opened again later it is new
+  for (const k of now) if (start || !shown.has(k)) BASE.add(k);
+}
+// The workbench can change its trade by itself (a new fill, a pick made in another window). For AUTO_HOLD ms
+// after that its order buttons do nothing: a click aimed at the trade that was there must never reach the new one.
+const AUTO_HOLD = 2000;
+let SHOWN_KEY, SHOWN_NOW = null, AUTO_AT = 0, USER_AT = 0, USER_ROW = null, BACK_AT = 0;
+const autoHeld = () => Date.now() - AUTO_AT < AUTO_HOLD;
+function noteShown(key) {
+  if (key === SHOWN_KEY) return;
+  // The same trade whose open time was only just learned is not a switch.
+  const [a, b] = [SHOWN_KEY, key].map(k => (k || "").split("|"));
+  if (key && SHOWN_KEY && a[0] === b[0] && a[1] === b[1] && (!a[2] || !b[2])) { SHOWN_KEY = key; return; }
+  const first = SHOWN_KEY === undefined;
+  SHOWN_KEY = key;
+  // Nothing to press, or this very trade (not just any) was picked here by the user a moment ago.
+  if (first || !key || b[0] === "chart" || (Date.now() - USER_AT < 1500 && USER_ROW != null && (b[0] === USER_ROW || (b[0] === "spread" && b[1] === USER_ROW)))) return;
+  AUTO_AT = Date.now();
+  const ws = $("workspace");
+  ws.classList.add("autosel");
+  setTimeout(() => { if (!autoHeld()) ws.classList.remove("autosel"); }, AUTO_HOLD + 20);
+}
+document.addEventListener("click", e => {
+  const row = e.target.closest?.("[data-sel], [data-spsel]");
+  if (row) { USER_AT = Date.now(); USER_ROW = row.dataset.spsel ?? row.dataset.sel; }
+  if (e.target.closest?.(".one-other")) BACK_AT = Date.now();        // the second click of a double click on Back never sends
+  const b = e.target.closest?.("#workspace button.cx, #workspace button.spx");
+  if (!b || !(autoHeld() || Date.now() - BACK_AT < 600)) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const sym = b.dataset.symbol;
+  if (sym) { POS_MSG[sym] = {cls: "warn", text: "Nothing sent: the workbench had just switched to this trade. Click again if you meant it."}; if (lastState) render(lastState); }
+}, true);
 function newestPosition(rows) {
   return rows.filter(p => p.opened).sort((a, b) => b.opened.localeCompare(a.opened))[0] || null;
 }
 function selected(st) {
   const rows = ordered(st);
   if (SEL && !rows.some(p => p.symbol === SEL)) {
-    if (LOCKED) return null;          // locked symbol is gone: show nothing, never act on another one
-    SEL = null; USER_PICK = null;
+    // The trade on screen closed: show nothing, never another trade in the same place.
+    if (LOCKED) return null;
+    SEL = null; SEL_CLEARED = true; USER_PICK = null;
   }
+  noteBase(st, rows);
   const newest = newestPosition(rows);
   const typing = document.activeElement?.closest?.("#workspace input, #jr-pos .jr-keep");
   if (newest && newest.symbol + newest.opened !== NEWEST_SEEN && !typing) {
     const first = NEWEST_SEEN === null;
     NEWEST_SEEN = newest.symbol + newest.opened;
-    if (!LOCKED && (!first || !SEL)) { if (SEL !== newest.symbol) USER_PICK = null; SEL = newest.symbol; SEL_CLEARED = false; }
+    // Only a trade opened later than any seen before is a new one: when the newest closes, the one before it
+    // becomes "newest" without being new.
+    const later = newest.opened > NEWEST_AT;
+    if (later) NEWEST_AT = newest.opened;
+    if (!LOCKED && later && (!first || !SEL || !BASE.has(baseKey(newest)))) { if (SEL !== newest.symbol) USER_PICK = null; SEL = newest.symbol; SEL_CLEARED = false; }
   }
   if (!SEL && !SEL_CLEARED && rows.length) SEL = (newest || rows[0]).symbol;
   return rows.find(p => p.symbol === SEL) || null;
@@ -664,6 +738,7 @@ function pickStrict(sym) {
 }
 function userPicked(p) { return !!(p && USER_PICK && USER_PICK.sym === p.symbol && USER_PICK.side === p.side && USER_PICK.opened === (p.opened || "")); }
 function select(sym) {
+  USER_AT = Date.now(); USER_ROW = sym;
   const picked = sym && (lastState?.positions || []).find(x => x.symbol === sym);
   USER_PICK = picked ? {sym, side: picked.side, opened: picked.opened || ""} : null;
   SEL = sym; SEL_CLEARED = !sym; SEL_AT = Date.now();
@@ -728,7 +803,7 @@ function openRiskEdit(open) {
 $("t-risk-gear").addEventListener("click", () => openRiskEdit($("t-risk-edit").style.display === "none"));
 $("t-risk-cancel").addEventListener("click", () => openRiskEdit(false));
 $("t-risk-save").addEventListener("click", async () => {
-  const vals = [...$("t-risk-edit").querySelectorAll("input")].map(el => parseFloat(el.value));
+  const vals = [...$("t-risk-edit").querySelectorAll("input")].map(el => numOf(el.value));
   if (vals.some(v => !(v > 0))) { $("t-risk-msg").className = "tk-msg bad"; $("t-risk-msg").textContent = "Four amounts above $0."; return; }
   try {
     await post("/api/ui/prefs", {riskChoices: vals});
@@ -781,8 +856,12 @@ function addEst(p, n) {
   const stop = ADD_STOP === "risk" ? (q0 * stop0 + n * px0) / (q0 + n) : stop0;
   return {avg, stop, risk: (avg - stop) * d * (q0 + n), was};
 }
+// A typed whole number: "1,000" is 1000; anything else that is not a plain number ("1.5", "10,00") is NaN and refused.
+const intOf = v => { const s = String(v ?? "").trim(); return /^(\d+|\d{1,3}(,\d{3})+)$/.test(s) ? Number(s.replaceAll(",", "")) : NaN; };
+// The same for an amount: "1,000.50" is 1000.5; "1,5" is NaN.
+const numOf = v => { const s = String(v ?? "").trim(); return /^(\d+|\d{1,3}(,\d{3})+)?(\.\d*)?$/.test(s) && /\d/.test(s) ? Number(s.replaceAll(",", "")) : NaN; };
 function addEstText(p, sym) {
-  const n = parseInt(AD_INPUT[sym]);
+  const n = intOf(AD_INPUT[sym]);
   if (!(n > 0)) return ADD_STOP === "risk" ? "Keep risk: the stop moves up so the $ at risk stays the same." : "Keep stop: the stop stays where it is; the $ at risk grows.";
   const e = addEst(p, n);
   if (!e) return "";
@@ -814,6 +893,21 @@ document.addEventListener("click", async e => {
   if (row && !e.target.closest("button")) select(row.dataset.sel);
 });
 
+// One screen: from entry to now on a trade's row, with ticks at the stop and the targets; the loss side is always left.
+function miniBar(p) {
+  if (!window.ONE_ON || !ONE_ON()) return "";
+  const entry = p.r ? p.r.entry : p.avg_price, dir = p.side === "LONG" ? 1 : -1;
+  const tg = (p.targets_all || []).length ? p.targets_all.map(t => t.price) : [p.target_price];
+  const ends = [p.stop_price, p.r?.stop, ...tg].filter(v => v != null);
+  if (p.last == null || entry == null || !ends.length) return "";
+  const vals = [entry, p.last, ...ends].map(v => v * dir), lo = Math.min(...vals), hi = Math.max(...vals);
+  if (!(hi > lo)) return "";
+  const X = v => ((v * dir - lo) / (hi - lo) * 100).toFixed(1), e = +X(entry), l = +X(p.last);
+  const tick = (v, c) => v == null ? "" : `<u class="${c}" style="left:${X(v)}%"></u>`;
+  return `<div class="mini" title="From your entry to the price now. Ticks: stop, entry, target.">`
+    + `<i class="${l >= e ? "up" : "dn"}" style="left:${Math.min(e, l)}%;width:${Math.abs(l - e)}%"></i>`
+    + tick(p.stop_price, "st") + tg.map(v => tick(v, "tg")).join("") + tick(entry, "en") + `</div>`;
+}
 // Every open position: today's first, then carried ones (same order as the workbench strip).
 function renderDayList(st) {
   const rows = ordered(st);
@@ -829,7 +923,7 @@ function renderDayList(st) {
         <span class="held">${p.held === "MIXED" ? `<span class="tag est" title="Carried and traded today">MIXED</span>`
           : p.held === "CARRIED" ? `<span class="tag" title="Held from before today">CARRIED</span>` : ""}
         ${pctS(p.open_pnl_pct)}${r ? `<span class="num ${cls(r.live_r)}">${fmtR(r.live_r)}</span>` : p.held === "CARRIED" ? "" : `<span>R not set</span>`}</span></div>
-      <div class="r3"><span class="num">Stop ${p.trail ? `trail ${p.trail.level != null ? "~" + px(p.trail.level) : ""}` : p.stop_price != null ? px(p.stop_price) : "none"} · Tgt ${targetsTxt(p)}</span>${protTag(p)}</div></div>`;
+      ${miniBar(p)}<div class="r3"><span class="num">Stop ${p.trail ? `trail ${p.trail.level != null ? "~" + px(p.trail.level) : ""}` : p.stop_price != null ? px(p.stop_price) : "none"} · Tgt ${targetsTxt(p)}</span>${protTag(p)}</div></div>`;
   }).join("");
 }
 
@@ -972,7 +1066,11 @@ document.addEventListener("click", e => {
   if (lastState) render(lastState);
 });
 document.addEventListener("input", e => {
-  if (e.target.classList?.contains("trail-val")) trailDraft(e.target.dataset.symbol).value = parseFloat(e.target.value) || 0;
+  if (!e.target.classList?.contains("trail-val")) return;
+  trailDraft(e.target.dataset.symbol).value = numOf(e.target.value) || 0;
+  // The send button still says the old distance: off until it is drawn again with the new one.
+  const go = document.querySelector(`#workspace [data-key="trlx:${CSS.escape(e.target.dataset.symbol)}"]`);
+  if (go) go.disabled = true;
 });
 document.addEventListener("change", e => {
   if (e.target.classList?.contains("trail-val") && lastState) { e.target.blur(); render(lastState); }
@@ -1018,6 +1116,17 @@ function renderWorkspace(p, st) {
     ${resultBox(p, sym)}
   </div>`;
 }
+// Stop + target as one order, while at least one of the two is missing (never over a trailing stop). It sends the
+// Stop box and the Target box together; an empty box keeps the working price.
+const canPair = p => !p.trail && !(p.stop_price != null && (p.targets_all || []).length);
+function exitsBtn(p, sym, style = "act") {
+  return canPair(p) ? actionBtn(`ex:${sym}`, "Stop + target", "exits", {symbol: sym}, "", false, style) : "";
+}
+function pairHint(p) {
+  const noStop = p.stop_price == null && !p.trail, noTgt = !(p.targets_all || []).length;
+  return noStop && noTgt ? "Type both prices, then Stop + target sends them as one OCO."
+    : noTgt && !p.trail ? "No target yet: type its price, then Set target or Stop + target." : noStop ? "No stop yet: type its price, then Set stop or Stop + target." : "";
+}
 // Rows shared by the Classic workbench and the Cockpit layout (cockpit.js): same buttons, same keys.
 function targetRow(p, sym, noR, tgtNote) {
   const nT = (p.targets_all || []).length;
@@ -1025,9 +1134,10 @@ function targetRow(p, sym, noR, tgtNote) {
         <div class="ctl">${[1, 1.5, 2, 3].map(v => actionBtn(`tr${v}:${sym}`, `${v}R`, "target", {symbol: sym, r: v}, "", noR, "act")).join("")}<span class="gap"></span>
           <input class="in ms-input tg-input" data-symbol="${esc(sym)}" inputmode="decimal" placeholder="price" value="${esc(TG_INPUT[sym] || "")}">
           ${actionBtn(`tg:${sym}`, nT ? "Replace target" : "Set target", "target", {symbol: sym, custom: 1}, "", false, "act")}
+          ${exitsBtn(p, sym)}
           ${noR ? `<span class="why">R needs a companion entry: type a price</span>` : ""}
           ${tifSeg(p, sym)}</div>
-        ${(p.stop_price == null && !p.trail) !== !nT ? `<div class="warnline mut" style="color:var(--muted)">${!nT ? "No target yet: Set target pairs it with the stop as one OCO." : "No stop yet: Set stop pairs it with the target as one OCO."}</div>` : ""}</div>`;
+        ${pairHint(p) ? `<div class="warnline mut" style="color:var(--muted)">${pairHint(p)}</div>` : ""}</div>`;
 }
 // How long the working stop and target last (stocks). With none working, the choice for the next Set stop,
 // Set target or trail; Day exits can be sent again as GTC at the same prices.
@@ -1075,7 +1185,7 @@ function addRow(p, sym, open) {
           <div class="seg" role="radiogroup" aria-label="Stop after adding">${[["price", "Keep stop"], ["risk", "Keep risk"]].map(([v, t]) =>
             `<button type="button" role="radio" aria-checked="${ADD_STOP === v}" data-astop="${v}" class="${ADD_STOP === v ? "on" : ""}">${t}</button>`).join("")}</div>
           <span class="gap"></span>
-          ${actionBtn(`add:${sym}`, `Add${AD_INPUT[sym] > 0 ? " " + AD_INPUT[sym] : ""}`, "add", {symbol: sym}, "", !lastState?.trading?.armed || !open, "act")}</div>
+          ${actionBtn(`add:${sym}`, `Add${intOf(AD_INPUT[sym]) > 0 ? " " + qty(intOf(AD_INPUT[sym])) : ""}`, "add", {symbol: sym}, "", !lastState?.trading?.armed || !open, "act")}</div>
         <div class="warnline mut" style="color:var(--muted)" data-addest="${esc(sym)}">${esc(addEstText(p, sym))}</div>
         <div class="warnline mut" style="color:var(--muted)">${!lastState?.trading?.armed ? "An add is an entry: arm entries first. " : ""}Schwab drops your stop/target while the add fills, then one OCO goes back on the full size; 1R is recalculated.</div></div>`;
 }
@@ -1178,7 +1288,7 @@ document.addEventListener("click", async e => {
   if (CONFIRM.busy.has(key)) return;
   CONFIRM.busy.add(key);
   b.disabled = true; b.textContent = "Working...";
-  if (["symcancel", "close", "be", "move", "partial", "target", "trail", "add", "tif"].includes(act)) {
+  if (["symcancel", "close", "be", "move", "partial", "target", "trail", "add", "tif", "exits"].includes(act)) {
     const sym = b.dataset.symbol;
     const pickGone = () => !!b.dataset.pick && !pickStrict(sym);
     if (pickGone()) {
@@ -1202,15 +1312,29 @@ document.addEventListener("click", async e => {
       POS_MSG[sym] = {cls: "bad", text: "Type the new stop price first."};
       CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
     }
-    if (act === "partial" && b.dataset.custom && !(parseInt(PT_INPUT[sym]) > 0)) {
-      POS_MSG[sym] = {cls: "bad", text: "Type how many to send first."};
+    // Stop + target: the prices exactly as typed; an empty box means "keep the working one", so say which is missing.
+    const exStop = (MS_INPUT[sym] || "").trim(), exTgt = (TG_INPUT[sym] || "").trim();
+    if (act === "exits" && ((!exStop && pPos?.stop_price == null) || (!exTgt && !(pPos?.targets_all || []).length))) {
+      POS_MSG[sym] = {cls: "bad", text: !exStop && pPos?.stop_price == null ? "Type the stop price in the Stop box first." : "Type the target price in the Target box first."};
       CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
+    }
+    if (act === "partial" && b.dataset.custom && !(intOf(PT_INPUT[sym]) > 0)) {
+      POS_MSG[sym] = {cls: "bad", text: PT_INPUT[sym] ? `"${PT_INPUT[sym]}" is not a whole number: nothing sent.` : "Type how many to send first."};
+      CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
+    }
+    if (act === "trail" && key.startsWith("trlx:")) {
+      // The distance on the button must be the one in the panel now.
+      const d = trailDraft(sym);
+      if (d.unit !== b.dataset.unit || String(d.value) !== b.dataset.value || d.basis !== b.dataset.basis) {
+        POS_MSG[sym] = {cls: "warn", text: "Nothing sent: the trail settings changed as you clicked. Check the button and click again."};
+        CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
+      }
     }
     // A Pad Add button carries its own size, price mode, offset and stop choice.
     const adFixed = act === "add" && parseInt(b.dataset.shares) > 0
       ? {shares: parseInt(b.dataset.shares), mode: b.dataset.mode || "mid", offset: Number(b.dataset.offset || 0), stop: b.dataset.stopmode === "risk" ? "risk" : "price"} : null;
-    if (act === "add" && !adFixed && !(parseInt(AD_INPUT[sym]) > 0)) {
-      POS_MSG[sym] = {cls: "bad", text: "Type how many shares to add first."};
+    if (act === "add" && !adFixed && !(intOf(AD_INPUT[sym]) > 0)) {
+      POS_MSG[sym] = {cls: "bad", text: AD_INPUT[sym] ? `"${AD_INPUT[sym]}" is not a whole number: nothing sent.` : "Type how many shares to add first."};
       CONFIRM.busy.delete(key); if (lastState) render(lastState); return;
     }
     const ptFixed = parseInt(b.dataset.shares) > 0 ? parseInt(b.dataset.shares) : 0;   // a Pad button with a share count
@@ -1231,31 +1355,33 @@ document.addEventListener("click", async e => {
                     partial: ptLabel === "all" && !ptRest ? "Closing at market..." : `Sending partial ${ptLabel} (${pMode}${offTxt(pOff)}${ptRest ? ", keeps working" : ""})...`,
                     add: adFixed ? `Adding ${adFixed.shares} (${adFixed.mode}${offTxt(adFixed.offset)}, ${adFixed.stop === "risk" ? "keep risk" : "keep stop"})...`
                                : `Adding ${AD_INPUT[sym]} (${ADD_MODE}${offTxt(rowOff("add", ADD_MODE, sym))}, ${ADD_STOP === "risk" ? "keep risk" : "keep stop"})...`,
+                    exits: "Sending the stop and target together...",
                     target: `Replacing target with ${b.dataset.custom ? TG_INPUT[sym] : b.dataset.r + "R"}...`,
                     trail: `Starting trailing stop ${unitTxt({unit: b.dataset.unit, value: b.dataset.value})}...`}[act]};
     if (SEL === sym && lastState) render(lastState);
-    const url = {close: "/api/position/close", tif: "/api/position/exit_tif", symcancel: "/api/position/cancel_orders",
+    const url = {close: "/api/position/close", exits: "/api/position/exits", tif: "/api/position/exit_tif", symcancel: "/api/position/cancel_orders",
                  be: "/api/position/move_stop", move: "/api/position/move_stop",
                  partial: "/api/position/partial", add: "/api/position/add", target: "/api/position/set_target", trail: "/api/position/trail"}[act];
     const payload = act === "trail" ? {symbol: sym, unit: b.dataset.unit, value: parseFloat(b.dataset.value), basis: b.dataset.basis}
       : act === "target" ? (b.dataset.custom ? {symbol: sym, price: TG_INPUT[sym]} : {symbol: sym, r: parseFloat(b.dataset.r)})
       : act === "add" ? (adFixed ? {symbol: sym, shares: adFixed.shares, mode: adFixed.mode, stop_mode: adFixed.stop, offset: adFixed.offset}
-                                 : {symbol: sym, shares: parseInt(AD_INPUT[sym]), mode: ADD_MODE, stop_mode: ADD_STOP, offset: rowOff("add", ADD_MODE, sym)})
+                                 : {symbol: sym, shares: intOf(AD_INPUT[sym]), mode: ADD_MODE, stop_mode: ADD_STOP, offset: rowOff("add", ADD_MODE, sym)})
+      : act === "exits" ? {symbol: sym, stop: exStop, target: exTgt}
       : act === "be" ? {symbol: sym, be: true}
       : act === "move" ? {symbol: sym, stop: MS_INPUT[sym]}
       : act === "partial" ? (ptFixed ? {symbol: sym, shares: ptFixed, mode: pMode, offset: pOff, only_part: true}
-                             : b.dataset.custom ? {symbol: sym, shares: parseInt(PT_INPUT[sym]), mode: pMode, offset: pOff, rest: ptRest}
+                             : b.dataset.custom ? {symbol: sym, shares: intOf(PT_INPUT[sym]), mode: pMode, offset: pOff, rest: ptRest}
                                               : {symbol: sym, pct: parseFloat(b.dataset.pct), mode: pMode, offset: pOff, rest: ptRest})
       : act === "tif" ? {symbol: sym, tif: b.dataset.tif, expect: {qty: pPos?.qty, stop: pPos?.stop_best ?? pPos?.stop_price ?? null,
                           targets: (pPos?.targets_all || []).map(x => x.price)}}
       : {symbol: sym};
-    if (["be", "move", "target", "trail"].includes(act) && exPick(sym) === "GTC") payload.exit_tif = "GTC";
+    if (["be", "move", "target", "trail", "exits"].includes(act) && exPick(sym) === "GTC") payload.exit_tif = "GTC";
     if (b.dataset.expect && (act === "move" || act === "target")) {
       // Sent from a chart: the server refuses it unless the position and the line still are what was dragged.
       try { payload.expect = JSON.parse(b.dataset.expect); } catch (err) { payload.expect = "unreadable"; }
     }
     try {
-      let r = await post(url, payload);
+      let r = await post(url, payload, act === "exits" ? 60000 : 25000);   // cancel, confirm, send, check again
       // The server refuses a close/partial that may split a spread or uncover a short until confirmed.
       let sentPayload = payload;
       if (r.needs_confirm && confirm(`${r.error}\n\nSend the ${act} for ${sym} anyway?`) && !pickGone()) {
@@ -1274,6 +1400,19 @@ document.addEventListener("click", async e => {
         r = choice && !pickGone() ? await post(url, {...sentPayload, trail_choice: choice, trail_order: r.trail_order, trail_reached: r.reached})
                    : {ok: false, error: `Nothing sent: the ${act} was not sent and the trail keeps working.`};
       }
+      // Schwab counts a working stop or target against a new pair on some accounts: the server sent nothing (or the
+      // pair was refused) and says what a swap would do. Only this confirm sends it, bound to that same exit.
+      let paired = act === "exits";
+      if (r.needs_swap) {
+        const s = r.needs_swap;
+        if (confirm(`${act === "exits" ? "" : (r.error || "") + "\n\n"}${s.text}`) && !pickGone()) {
+          paired = true;
+          r = await post("/api/position/exits", {symbol: sym, stop: s.stop, target: s.target, swap: s,
+                                                 ...(exPick(sym) === "GTC" ? {exit_tif: "GTC"} : {})}, 60000);
+          if (r.needs_swap) r = {ok: false, error: r.error};      // never a second question for one click
+        } else if (act === "exits") r = {ok: false, error: "Nothing sent: the working exit was left as it is."};
+      }
+      if (paired && r.ok) { MS_INPUT[sym] = ""; TG_INPUT[sym] = ""; }
       if (act === "move" && r.ok) MS_INPUT[sym] = "";
       if (act === "partial" && r.ok) PT_INPUT[sym] = "";
       if (act === "add" && r.ok && !adFixed) AD_INPUT[sym] = "";
@@ -1388,7 +1527,51 @@ function renderUpdate(st) {
     <button type="button" class="btn sm ghost" id="update-hide">Hide</button>`;
   $("update-hide").onclick = () => { UPDATE_HIDDEN = u.version; try { localStorage.setItem("updateHidden", u.version); } catch (e) {} b.style.display = "none"; };
 }
+// While a mouse button or finger is down nothing is redrawn: a button replaced between press and release never
+// gets its click. At most HOLD_MAX, and the redraw follows right after the release.
+const HOLD_MAX = 1500;
+let PTR_DOWN = 0, PTR_UP = 0, RENDER_LATE = false;
+function renderHeld() {
+  const held = (PTR_DOWN && Date.now() - PTR_DOWN < HOLD_MAX) || Date.now() - PTR_UP < 60;
+  if (held) RENDER_LATE = true;
+  return !!held;
+}
+function renderFree() { PTR_DOWN = 0; PTR_UP = 0; }
+document.addEventListener("pointerdown", () => { PTR_DOWN = Date.now(); }, true);
+for (const ev of ["pointerup", "pointercancel"]) document.addEventListener(ev, () => {
+  if (!PTR_DOWN) return;
+  PTR_DOWN = 0; PTR_UP = Date.now();
+  setTimeout(() => { if (RENDER_LATE && !PTR_DOWN) { renderFree(); RENDER_LATE = false; if (lastState) render(lastState); } }, 70);
+}, true);
+document.addEventListener("click", renderFree, true);      // the click arrived: its own handlers may redraw
+// Write `html` into `box`. With `keep` (the input that has the cursor) everything around it is replaced and the
+// input itself stays, so the prices and the P&L move on while a price is typed. The input's counterpart is found
+// by its class and symbol; when the new page has none (the trade is gone) all of it is replaced.
+function drawAround(box, html, keep) {
+  if (!keep || !box.contains(keep)) { box.innerHTML = html; return; }
+  const fresh = box.cloneNode(false);
+  fresh.innerHTML = html;
+  const kind = [...keep.classList].filter(c => c !== "bad");
+  const twin = [...fresh.querySelectorAll("input")].find(x => kind.every(c => x.classList.contains(c))
+    && x.dataset.symbol === keep.dataset.symbol && x.dataset.ofrow === keep.dataset.ofrow && x.dataset.ofmode === keep.dataset.ofmode
+    && [...x.classList].filter(c => c !== "bad").length === kind.length);
+  if (!twin) { box.innerHTML = html; return; }
+  let o = box, n = fresh;
+  for (;;) {
+    const oc = [...o.childNodes].find(c => c.contains(keep)), nc = [...n.childNodes].find(c => c.contains(twin));
+    if (oc !== keep && (nc === twin || oc.nodeName !== nc.nodeName)) { box.innerHTML = html; return; }
+    if (oc === keep && nc !== twin) { box.innerHTML = html; return; }
+    const kids = [...n.childNodes], at = kids.indexOf(nc);
+    for (const c of [...o.childNodes]) if (c !== oc) c.remove();
+    oc.before(...kids.slice(0, at)); oc.after(...kids.slice(at + 1));
+    if (oc === keep) return;
+    for (const a of [...oc.attributes]) if (!nc.hasAttribute(a.name)) oc.removeAttribute(a.name);
+    for (const a of [...nc.attributes]) if (oc.getAttribute(a.name) !== a.value) oc.setAttribute(a.name, a.value);
+    o = oc; n = nc;
+  }
+}
 function render(st) {
+  if (renderHeld()) return;
   renderUpdate(st);
   $("status").textContent = st.demo ? "DEMO: invented data, no orders" : (st.status || "starting");
   $("status").className = "pill" + (st.status === "live" && !st.demo ? "" : " warn");
@@ -1429,7 +1612,7 @@ function render(st) {
   $("k-open").textContent = money(dayOpen);
   $("k-open").className = "v " + cls(dayOpen);
   const nDay = (st.positions || []).filter(isDay).length;
-  $("k-open-s").innerHTML = `${nDay} position${nDay === 1 ? "" : "s"}` + (o.mixed ? ` · mixed <span class="${cls(o.mixed)}">${money(o.mixed)}</span>` : "") + " · futures not visible";
+  $("k-open-s").innerHTML = `${nDay} position${nDay === 1 ? "" : "s"}` + (o.mixed ? ` · <b class="mx">mixed <span class="${cls(o.mixed)}">${money(o.mixed)}</span></b>` : "") + " · futures not visible";
   $("k-carry").textContent = o.carried == null ? "hidden" : money(o.carried);
   $("k-carry").className = o.carried == null ? "v mut" : "v";
   $("k-trades").innerHTML = `${st.summary.trades_closed}`;
@@ -1448,10 +1631,17 @@ function render(st) {
   if (VIEW === "entry") document.title = "Entry · Edge Trader";
   if (VIEW === "pad") document.title = "Pad · Edge Trader";
   $("daylist").innerHTML = renderDayList(st);
-  // Do not redraw the workbench while a price box has focus (it would eat the typing).
-  const ae = document.activeElement?.classList;
-  // Cockpit (cockpit.js) holds it while a ladder line is being dragged.
-  if (!ae?.contains("ms-input") && !ae?.contains("of-input") && !ae?.contains("trail-val") && !window.HOLD_WORKSPACE) $("workspace").innerHTML = renderWorkspace(p, st);
+  // While a price box has the cursor the workbench is redrawn around it (drawAround). A spread's own boxes
+  // (no symbol) are left to spreads.js. Cockpit (cockpit.js) holds it while a ladder line is being dragged.
+  const ae = document.activeElement, inWs = ae && ae.matches("input:not([type=checkbox])") && $("workspace").contains(ae) ? ae : null;
+  const spreadBox = !p && inWs && !inWs.dataset.symbol && !inWs.dataset.ofrow;
+  if (!spreadBox && !window.HOLD_WORKSPACE) drawAround($("workspace"), renderWorkspace(p, st), inWs);
+  // Judged once the wrappers have run: a spread's workbench may take the place of the position's.
+  SHOWN_NOW = p ? `${p.symbol}|${p.side}|${p.opened || ""}` : null;
+  queueMicrotask(() => {
+    const o = $("workspace").querySelector(":scope > .one-other");        // One screen on another symbol's chart: no order buttons there
+    noteShown(o ? "chart|" + o.dataset.shows : SHOWN_NOW);
+  });
   $("orders").innerHTML = renderOrders(st.orders || []);
   const nEntries = (st.orders || []).filter(o => o.cancellable).length;
   $("cancel-all-slot").innerHTML = nEntries > 1 ? cancelBtn("all", `Cancel all entries (${nEntries})`, {all: 1}) : "";
@@ -1516,8 +1706,8 @@ const post = (url, body, ms = 25000) => {
     }).finally(() => clearTimeout(timer));
 };
 function riskValue() {
-  const c = parseFloat($("t-risk-custom").value);
-  return c > 0 ? c : T.risk;
+  const v = $("t-risk-custom").value.trim();
+  return v ? numOf(v) || 0 : T.risk;          // something typed that is no amount: no plan, never the button's amount
 }
 const priceBox = id => $(id).value.trim() || null;   // blank = use R; anything typed is sent and validated
 function ticketReq() {
@@ -1527,8 +1717,8 @@ function ticketReq() {
           stop: T.stopType === "none" ? "" : $("t-stop").value.trim(),
           risk: T.sizeMode === "risk" ? riskValue() : 0, r: noTgt ? 0 : T.r, entry: T.entry, target_price: noTgt ? null : priceBox("t-tp"),
           split: two ? T.split : 0, t1_r: two ? T.t1r : 0, t1_price: two ? priceBox("t-t1p") : null,
-          stop_type: T.stopType, trail_unit: T.trailUnit, trail_value: parseFloat($("t-trailval").value) || 0,
-          trail_basis: T.trailBasis, size_mode: T.sizeMode, qty: T.sizeMode === "qty" ? ($("t-qty").value.trim() || null) : null,
+          stop_type: T.stopType, trail_unit: T.trailUnit, trail_value: numOf($("t-trailval").value) || 0,
+          trail_basis: T.trailBasis, size_mode: T.sizeMode, qty: T.sizeMode === "qty" ? (intOf($("t-qty").value) || $("t-qty").value.trim() || null) : null,
           targets: T.targets, limit_price: T.entry === "limit" ? ($("t-lmt").value.trim() || null) : null,
           entry_offset: isOpt() ? 0 : offOf("ticket", T.entry), exit_tif: tifOn() ? T.tif : "DAY"};
 }
@@ -1552,7 +1742,7 @@ function ticketReady() {
   if (!q.symbol || (q.entry === "limit" && !q.limit_price)) return false;
   if (q.size_mode === "risk") return q.stop && q.risk > 0;
   const stopOk = q.stop || q.stop_type === "none" || (q.stop_type === "trail" && q.trail_unit !== "R");
-  return parseInt(q.qty) > 0 && stopOk;
+  return intOf(q.qty) > 0 && stopOk;
 }
 const keyOf = q => [q.symbol, q.side, q.stop, q.risk, q.r, q.entry, q.target_price, q.split, q.t1_r, q.t1_price,
                     q.stop_type, q.trail_unit, q.trail_value, q.trail_basis, q.size_mode, q.qty, q.targets, q.limit_price, q.entry_offset, q.exit_tif].join("|");
@@ -1575,10 +1765,100 @@ function showOptName() {
   const c = T.chain, el = $("t-name"), sel = $("t-optsel"), p = T.plan && T.plan.ok ? T.plan : null;
   el.innerHTML = c && c.underlying === T.und ? `<b>${esc(c.underlying_name || c.underlying)}</b> · <span class="num" style="color:var(--text)">${px(c.underlying_price)}</span>` : "";
   sel.innerHTML = (T.chainStale ? `<span class="amb">Strike prices not updated for ${T.chainStale} s.</span> ` : "")
+    + (T.opt && c && !c.error && !(c.rows || []).some(r => r.symbol === T.opt.symbol)
+       ? `<span class="amb">Not in the list now (${chainN() === "all" ? "all" : chainN()} strikes): its row is not updating. Pick more strikes to see it.</span> ` : "")
     + (T.opt ? `Selected <b>${esc(optName(T.opt.symbol))}</b>${T.opt.penny ? " · penny steps" : " · nickel steps"}`
-    + (p ? ` · bid <span class="num">${px(p.bid)}</span> · ask <span class="num">${px(p.ask)}</span>${sprTxt(p)}` : "") : "");
+    + (p ? ` · bid <span class="num">${px(p.bid)}</span> · ask <span class="num">${px(p.ask)}</span>${sprTxt(p)}` : "") : "")
+    + (T.opt ? optPayoff(p, c) : "");
+}
+// The single option's payoff: the ticket's plan when there is one, else 1 contract at the mark (said so).
+function optPayoff(p, c) {
+  const planned = p && p.limit, price = planned ? Number(p.limit) : Number(T.opt.mark);
+  if (!(price > 0)) return "";
+  const side = (planned ? p.side : T.side) === "SHORT" ? -1 : 1;
+  const out = payoffSvg({legs: [{pc: T.pc, k: Number(T.opt.strike), side}], net: side * price,
+                         qty: planned ? Number(p.qty) || 1 : 1, mult: planned ? Number(p.multiplier) || 100 : 100,
+                         und: c && c.underlying === T.und ? Number(c.underlying_price) : 0});
+  return planned || !out ? out : out.replace('<div class="pf-h">', `<div class="pf-h mut">1 contract at the mark ${px(price)} until the ticket is filled in. </div><div class="pf-h">`);
 }
 const fmtK = k => Number.isInteger(k) ? `${k}` : `${k}`.replace(/0+$/, "");
+// ---- Payoff at expiry (Simon, 2026-12-21): a small picture of what the trade makes or loses at each
+// underlying price on the expiry day. Drawn from the ticket's own plan (strikes, limit, size); a picture
+// only, it sends nothing. legs: [{pc: "CALL" | "PUT", k: strike, side: 1 long | -1 short}], net: the
+// limit per unit (debit positive, credit negative), qty units, mult per unit, und the underlying now.
+function payoffAt(o, S) {
+  let v = -o.net;
+  for (const l of o.legs) v += l.side * Math.max(0, l.pc === "CALL" ? S - l.k : l.k - S);
+  return v * o.qty * o.mult;
+}
+function payoffSvg(o) {
+  if (!o || !o.legs.length || !(o.qty > 0) || !isFinite(o.net)) return "";
+  const ks = o.legs.map(l => l.k), kmin = Math.min(...ks), kmax = Math.max(...ks);
+  const und = o.und > 0 ? o.und : (kmin + kmax) / 2;
+  const pad = Math.max((kmax - kmin) * 1.2, und * 0.06, Math.abs(und - (kmin + kmax) / 2) * 1.3);
+  const lo = Math.max(0, Math.min(kmin, und) - pad), hi = Math.max(kmax, und) + pad;
+  const xs = [lo, ...ks.slice().sort((a, b) => a - b), hi], ys = xs.map(x => payoffAt(o, x));
+  // Unlimited ends: a slope past the last strike (long call up, short call down).
+  const slopeHi = o.legs.reduce((a, l) => a + (l.pc === "CALL" ? l.side : 0), 0);
+  const slopeLo = o.legs.reduce((a, l) => a + (l.pc === "PUT" ? l.side : 0), 0);
+  const maxG = slopeHi > 0 ? Infinity : Math.max(...ys), maxL = slopeHi < 0 ? -Infinity : Math.min(...ys);
+  // Breakevens: where the line crosses 0 between two corners.
+  const bes = [];
+  for (let i = 1; i < xs.length; i++) {
+    const [a, b] = [ys[i - 1], ys[i]];
+    if ((a < 0 && b >= 0) || (a > 0 && b <= 0)) bes.push(xs[i - 1] + (xs[i] - xs[i - 1]) * (0 - a) / (b - a));
+  }
+  const W = 300, H = o.h || 104, L = 40, R = 6, T0 = 8, B = 16;
+  const ymax = Math.max(...ys, 1), ymin = Math.min(...ys, -1), span = ymax - ymin;
+  const X = v => L + (v - lo) / (hi - lo) * (W - L - R), Y = v => T0 + (ymax - v) / span * (H - T0 - B);
+  const pts = xs.map((x, i) => `${X(x).toFixed(1)},${Y(ys[i]).toFixed(1)}`).join(" ");
+  const area = `${X(lo).toFixed(1)},${Y(0).toFixed(1)} ${pts} ${X(hi).toFixed(1)},${Y(0).toFixed(1)}`;
+  const k$ = v => { const a = Math.abs(v); return (v < 0 ? "-$" : "$") + (a >= 1000 ? (a / 1000).toFixed(a >= 10000 ? 0 : 1) + "k" : Math.round(a)); };
+  const tick = v => `<text x="${X(v).toFixed(1)}" y="${H - 3}" text-anchor="middle">${fmtK(+v.toFixed(v < 20 ? 1 : 0))}</text>`;
+  const xt = [lo + (hi - lo) * 0.1, lo + (hi - lo) * 0.5, lo + (hi - lo) * 0.9];
+  const id = "pf" + Math.random().toString(36).slice(2, 8);
+  const gain = maxG === Infinity ? "unlimited" : money(maxG, false), loss = maxL === -Infinity ? "unlimited" : money(-maxL, false);
+  const ror = isFinite(maxG) && isFinite(maxL) && maxL < 0 ? ` · return on risk <b>${Math.round(maxG / -maxL * 100)}%</b>` : "";
+  // Hover (Simon, 2026-12-21): the chart carries what it needs to show the P&L at the price under the mouse.
+  const hov = esc(JSON.stringify({legs: o.legs, net: o.net, qty: o.qty, mult: o.mult, lo, hi, W, L, R, T0, B, H, ymax, span}));
+  // bare: the Spread ticket's box above already says max gain / loss and breakeven, so no header and footer.
+  return `<div class="payoff" data-pf="${hov}">${o.bare ? "" : `<div class="pf-h"><span>At expiry: max gain <b class="pos">${gain}</b> · max loss <b class="neg">${loss}</b>${ror}</span></div>`}
+    <div class="pf-tip"></div><svg viewBox="0 0 ${W} ${H}" style="height:${H}px" preserveAspectRatio="none" role="img" aria-label="Profit and loss at expiry">
+      <defs><clipPath id="${id}u"><rect x="0" y="0" width="${W}" height="${Y(0)}"/></clipPath>
+        <clipPath id="${id}d"><rect x="0" y="${Y(0)}" width="${W}" height="${H}"/></clipPath></defs>
+      <polygon points="${area}" class="pf-up" clip-path="url(#${id}u)"/><polygon points="${area}" class="pf-dn" clip-path="url(#${id}d)"/>
+      <line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" class="pf-zero"/>
+      <polyline points="${pts}" class="pf-line pf-lu" clip-path="url(#${id}u)"/><polyline points="${pts}" class="pf-line pf-ld" clip-path="url(#${id}d)"/>
+      ${bes.map(b => `<line x1="${X(b)}" x2="${X(b)}" y1="${T0}" y2="${H - B}" class="pf-be"/>`).join("")}
+      ${o.und > 0 ? `<line x1="${X(und)}" x2="${X(und)}" y1="${T0}" y2="${H - B}" class="pf-now"/><text x="${X(und)}" y="${T0 + 1}" class="pf-nowt" text-anchor="middle">${px(und)}</text>` : ""}
+      <text x="${L - 4}" y="${Y(ymax) + 7}" text-anchor="end">${k$(ymax)}</text>
+      ${Y(0) + 3 - (Y(ymax) + 7) > 10 && Y(ymin) - (Y(0) + 3) > 10 ? `<text x="${L - 4}" y="${Y(0) + 3}" text-anchor="end">$0</text>` : ""}
+      <text x="${L - 4}" y="${Y(ymin)}" text-anchor="end">${k$(ymin)}</text>
+      ${xt.map(tick).join("")}
+      <line class="pf-hl" x1="0" x2="0" y1="${T0}" y2="${H - B}" style="display:none"/><circle class="pf-hd" r="2.6" cx="0" cy="0" style="display:none"/>
+    </svg>
+    ${o.bare ? "" : `<div class="pf-f mut">${bes.length ? `Breakeven ${bes.map(b => px(b)).join(" / ")}` : ""}${o.und > 0 ? `${bes.length ? " · " : ""}<span class="pf-nowk">|</span> now ${px(o.und)}` : ""} · at expiry only, before fees</div>`}</div>`;
+}
+window.payoffSvg = payoffSvg;
+// Hover on any payoff chart: price and P&L at expiry under the mouse (charts are re-drawn often, so delegated).
+document.addEventListener("mousemove", e => {
+  const box = e.target.closest && e.target.closest(".payoff[data-pf]");
+  document.querySelectorAll(".payoff.hov").forEach(b => { if (b !== box) { b.classList.remove("hov"); } });
+  if (!box) return;
+  let o; try { o = JSON.parse(box.dataset.pf); } catch { return; }
+  const svg = box.querySelector("svg"), r = svg.getBoundingClientRect();
+  const vx = (e.clientX - r.left) / r.width * o.W;
+  if (vx < o.L || vx > o.W - o.R) { box.classList.remove("hov"); return; }
+  const price = o.lo + (vx - o.L) / (o.W - o.L - o.R) * (o.hi - o.lo), pnl = payoffAt(o, price);
+  const vy = o.T0 + (o.ymax - pnl) / o.span * (o.H - o.T0 - o.B);
+  const hl = svg.querySelector(".pf-hl"), hd = svg.querySelector(".pf-hd"), tip = box.querySelector(".pf-tip");
+  hl.setAttribute("x1", vx); hl.setAttribute("x2", vx); hl.style.display = "";
+  hd.setAttribute("cx", vx); hd.setAttribute("cy", vy); hd.style.display = ""; hd.classList.toggle("neg", pnl < 0);
+  tip.innerHTML = `${px(price)} · <b class="${pnl >= 0 ? "pos" : "neg"}">${pnl >= 0 ? "+" : "-"}${money(Math.abs(pnl), false)}</b>`;
+  const bx = box.getBoundingClientRect(), left = e.clientX - bx.left;
+  tip.style.left = Math.min(Math.max(left, 50), bx.width - 50) + "px";
+  box.classList.add("hov");
+});
 function renderChain() {
   const box = $("t-chain"), c = T.chain;
   if (!T.exp) { box.innerHTML = `<div class="empty">${T.exps.length ? "Pick an expiry." : "Type the underlying."}</div>`; return; }
@@ -1631,9 +1911,10 @@ async function loadChain() {
   T.chain = null; renderChain();
   const seq = ++T.chainSeq;
   try {
-    const r = await post("/api/ticket/chain", {underlying: T.und, expiration: T.exp, put_call: T.pc, strikes: 16});
+    const r = await post("/api/ticket/chain", {underlying: T.und, expiration: T.exp, put_call: T.pc, strikes: chainN()});
     if (seq !== T.chainSeq) return;
     T.chain = r.ok ? r : {error: r.error || "no strikes"};
+    if (r.ok && T.opt) T.opt = (r.rows || []).find(x => x.symbol === T.opt.symbol) || T.opt;
     if (r.ok) { T.chainAt = Date.now(); T.chainStale = 0; $("t-chain").classList.remove("stale"); }
   } catch (e) { if (seq === T.chainSeq) T.chain = {error: "companion not reachable"}; }
   delete $("t-chain").dataset.scrolled;
@@ -1650,10 +1931,11 @@ async function refreshChain() {
   const c = T.chain;
   if (CHAIN_BUSY || CHAIN_PRESSED || document.hidden || !isOpt() || !T.und || !T.exp || !c || c.error) return;
   if ($("t-optbox").offsetParent === null) return;                      // ticket not shown (e.g. Manage window)
+  if (chainN() === "all" && Date.now() - (T.chainAt || 0) < 15000) return;   // All can be hundreds of strikes: every 15 s
   const seq = T.chainSeq, key = `${T.und}|${T.exp}|${T.pc}`;
   CHAIN_BUSY = true;
   try {
-    const r = await post("/api/ticket/chain", {underlying: T.und, expiration: T.exp, put_call: T.pc, strikes: 16});
+    const r = await post("/api/ticket/chain", {underlying: T.und, expiration: T.exp, put_call: T.pc, strikes: chainN()});
     if (!r.ok || CHAIN_PRESSED || seq !== T.chainSeq || key !== `${T.und}|${T.exp}|${T.pc}`) return;   // the pick changed meanwhile
     T.chain = r; T.chainAt = Date.now();
     if (T.opt) T.opt = (r.rows || []).find(x => x.symbol === T.opt.symbol) || T.opt;
@@ -1662,10 +1944,22 @@ async function refreshChain() {
   } catch (e) { /* keep the last strikes; the next refresh tries again */ }
   finally { CHAIN_BUSY = false; markChainAge(); }
 }
+// Strike count (Edward's request, 2026-12-21): 10 / 20 / 40 around the money or All, remembered per browser.
+const NK = ["10", "20", "40", "all"];
+function chainN() { const v = localStorage.getItem("chainStrikes"); return NK.includes(v) ? v : "20"; }
+function paintNk() { [...$("t-nk").children].forEach(x => x.classList.toggle("on", x.dataset.v === chainN())); }
+paintNk();
+window.chainN = chainN; window.paintNk = paintNk;      // the Spread ticket shares the same choice
+$("t-nk").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b || b.dataset.v === chainN()) return;
+  localStorage.setItem("chainStrikes", b.dataset.v); paintNk();
+  if ($("sp-nk")) [...$("sp-nk").children].forEach(x => x.classList.toggle("on", x.dataset.v === chainN()));
+  loadChain();                     // the picked contract stays picked when it is still in the list
+});
 // Strikes that stopped refreshing must not look current: dimmed, with their age, after 15 s.
 function markChainAge() {
   const age = T.chain && !T.chain.error && T.chainAt ? (Date.now() - T.chainAt) / 1000 : 0;
-  const stale = age > 15, was = T.chainStale || 0;
+  const stale = age > (chainN() === "all" ? 35 : 15), was = T.chainStale || 0;
   T.chainStale = stale ? Math.round(age) : 0;
   if (T.chainStale === was) return;
   $("t-chain").classList.toggle("stale", stale);
@@ -1731,6 +2025,7 @@ function lookupSymbol() {
 function onTicketEdit() {
   // Any edit invalidates the shown plan at once: the button can never send stale numbers.
   T.plan = null; T.seq++;
+  if (isOpt() && $("t-optsel").querySelector(".payoff")) showOptName();   // no chart for numbers not planned yet
   const k = keyOf(ticketReq());
   if (k !== T.intentKey) { T.intentKey = k; T.ticketId = crypto.randomUUID(); }
   renderTargets();
@@ -1745,7 +2040,7 @@ function scheduleRefresh(delay = 350) {
 }
 async function refreshPlan() {
   if (T.busy) { scheduleRefresh(1000); return; }        // never reprice during a submission
-  if (!ticketReady()) { T.plan = null; renderTicket(); return; }
+  if (!ticketReady()) { T.plan = null; renderTicket(); if (isOpt()) showOptName(); return; }
   const req = ticketReq(), seq = ++T.seq;
   try {
     const p = await post("/api/ticket/plan", req);
@@ -1755,6 +2050,7 @@ async function refreshPlan() {
     if (p.name || p.last) showName({symbol: p.symbol, found: true, name: p.name, last: p.last, change_pct: p.change_pct});
   } catch (e) { if (seq === T.seq) T.plan = {ok: false, errors: ["companion not reachable"]}; }
   renderTicket();
+  if (isOpt()) showOptName();                             // the payoff chart follows the plan
   scheduleRefresh(document.hasFocus() ? 5000 : 30000);   // fresh price while you work the ticket
 }
 // Target chips: clicking an R clears that target's price box; typing a price overrides the R.

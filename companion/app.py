@@ -552,7 +552,7 @@ async def ticket_chain(request: Request):
     try:
         out = await run_in_threadpool(trader.chain, str(body.get("underlying") or ""),
                                       str(body.get("expiration") or ""), str(body.get("put_call") or ""),
-                                      int(body.get("strikes") or 16))
+                                      body.get("strikes") or 16)
         return {"ok": True, **out}
     except Exception as e:
         return {"ok": False, "error": f"{e}"[:200]}
@@ -759,6 +759,18 @@ async def position_set_target(request: Request):
                                    ((pos or {}).get("trail") or {}).get("level"), _trail_choice(body),
                                    (pos or {}).get("trail"), body.get("expect") if "expect" in body else None,
                                    body.get("exit_tif"))
+
+
+@app.post("/api/position/exits")
+async def position_exits(request: Request):
+    """One stop + one target for the whole position as one OCO ({"stop", "target"}; a blank one keeps the
+    working price). With one exit already working the answer is needs_swap and nothing is sent; the page asks,
+    then sends that back as "swap": the old exit is cancelled and confirmed gone before the pair goes in."""
+    _guard(request)
+    body = await request.json()
+    return await run_in_threadpool(trader.set_exits, str(body.get("symbol") or ""), body.get("stop"), body.get("target"),
+                                   poller.order_snapshot(), set(poller.terminal), body.get("exit_tif"),
+                                   (body.get("swap") or "unreadable") if "swap" in body else None)
 
 
 def _trail_choice(body: dict) -> dict | None:

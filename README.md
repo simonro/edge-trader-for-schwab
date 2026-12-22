@@ -87,7 +87,10 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   shares or contracts yourself. Sizing by quantity also allows **no stop** (a red warning and a
   confirmation on every click) and either way you can send **no target**. The order then carries only
   what you picked; add the missing stop or target later from the trade (Set stop / Set target), and
-  once it has both they are paired as one OCO.
+  once it has both they are paired as one OCO. **Stop + target** sends both in one click. If one of them
+  is already working, the app asks first, cancels it, waits until Schwab confirms it is gone, then sends
+  the pair (some accounts reject a new pair while the old stop still works). If Schwab refuses the pair,
+  the stop goes back in alone.
 - **Day or GTC exits (stocks):** the stop and target end at the close unless you pick GTC; then they stay at
   Schwab overnight. The entry itself is always Day. On an open trade, the Day | GTC switch on the Stop
   and Target rows sends the same stop and target again with the other duration (with two targets, the farther

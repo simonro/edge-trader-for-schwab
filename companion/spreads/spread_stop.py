@@ -12,7 +12,8 @@ Trigger (plan section 4b): the net mid from both legs' real-time bid / ask. Each
 quote time, after the spread was created, and the two legs' quote times within 10 s of each other. A credit
 spread is at its stop when the cost to close (mid) rises to the stop; a debit spread when its value (mid)
 falls to it. It must be at the stop on two DISTINCT Schwab observations (newer quote times) at least 2.5 s
-apart; missing, stale or off-stop data resets the count. Regular hours only; an OPEN spread, or one whose close
+apart; quotes that cannot be true (no price from 0 to the strike width fits them) or say nothing (the legs' bid /
+ask gaps add up to more than the width) suspend the watch; missing, stale or off-stop data resets the count. Regular hours only; an OPEN spread, or one whose close
 is working (a resting close does not stop the watch).
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ create table if not exists spread_stop_events (spread_id text, created text, kin
 MAX_AGE = 15.0      # seconds a leg quote may be old (Schwab's quote time)
 SKEW = 10.0         # seconds the two legs' quote times may differ
 GAP = 2.5           # seconds between the first and the confirming observation
-STALE_GAP = 10.0    # a pending first hit older than this (a polling gap) no longer counts
+STALE_GAP = 10.0    # no look at the quotes for this long (a polling gap): a pending first hit no longer counts
 
 
 def _ms(v) -> float | None:
@@ -63,6 +64,7 @@ class StopWatch:
                                (now_iso(),))
         # spread -> (count, last quote time, first quote time, the stop's set_at): a moved stop starts over
         self._obs: dict[str, tuple[int, float, float, str]] = {}
+        self._looked: dict[str, float] = {}      # spread -> when its quotes were last looked at (this app's clock)
 
     def _event(self, sid: str, kind: str, mid: float | None = None, detail: str = "") -> None:
         with self.store._lock, self.store._con:
@@ -214,6 +216,12 @@ class StopWatch:
         if created is None or min(qn, qf) < created:
             return pause("suspended", "waiting for quotes newer than the spread")
         mid = out["mid"]
+        width = _ms((sp.get("ticket") or {}).get("width")) or _ms(sp.get("width"))
+        gaps = sum(ask - bid for bid, ask, _ in legs)          # the real price is within half of this around the mid
+        if width:                      # wide quotes alone never stop the watch: that is when a stop is needed
+            if mid - gaps / 2 > width + 1e-9 or mid + gaps / 2 < -1e-9:
+                return pause("suspended", f"impossible quotes: mid {mid:.2f} on a {width:g} wide spread")
+        looked, self._looked[sid] = self._looked.get(sid, now), now
         hit = mid >= s["price"] if credit else mid <= s["price"]
         if not hit:
             self._obs.pop(sid, None)
@@ -222,7 +230,7 @@ class StopWatch:
             return out
         newest = max(qn, qf)
         n, last, first, rev = self._obs.get(sid, (0, 0.0, newest, s["set_at"]))
-        if rev != s["set_at"] or (n and (newest - last) / 1000 > STALE_GAP):
+        if rev != s["set_at"] or (n and now - looked > STALE_GAP):
             n, last, first, rev = 0, 0.0, newest, s["set_at"]     # a moved stop, or a gap in the watch: start over
         if newest > last:
             n, last = n + 1, newest

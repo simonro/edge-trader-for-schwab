@@ -33,3 +33,9 @@ def test_network_error_is_silent_and_opt_out_works(tmp_path, monkeypatch):
     assert uc.check(now=1, cache=tmp_path / "u.json", fetch=fail) is None
     monkeypatch.setenv("EDGE_TRADER_NO_UPDATE_CHECK", "1")
     assert uc.check(now=1, cache=tmp_path / "v.json", fetch=_fetch("v9.0.0")) is None
+
+
+def test_a_beta_tester_is_told_about_the_final_version():
+    from companion.update_check import newer
+    assert newer("v1.9.2", "1.9.2-beta.1") and newer("v1.9.3", "1.9.2-beta.1")
+    assert not newer("v1.9.1", "1.9.2-beta.1") and not newer("v1.9.2", "1.9.2")

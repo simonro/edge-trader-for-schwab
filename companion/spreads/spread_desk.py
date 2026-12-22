@@ -540,10 +540,24 @@ class SpreadDesk:
                                "contracts cannot be ruled out; wait for the GTC dot to turn green")
         orders = self.t._fresh_orders(client, self._snapshot())
         terminal = terminal_ids(orders)
-        return sorted({o.get("orderId") for o in _nodes(orders)
-                       if o.get("orderId") not in terminal and o.get("orderId") not in exclude
-                       and o.get("status") not in TERMINAL
-                       and _all_symbols({"orderLegCollection": o.get("orderLegCollection")}) & syms})
+        found = sorted({o.get("orderId") for o in _nodes(orders)
+                        if o.get("orderId") not in terminal and o.get("orderId") not in exclude
+                        and o.get("status") not in TERMINAL
+                        and _all_symbols({"orderLegCollection": o.get("orderLegCollection")}) & syms})
+        # The sweep's copy of an older order can be 30 s old (a GTC target cancelled just now still reads
+        # WORKING there): each one is asked by id before it counts. Unreadable counts as working.
+        out = []
+        for i, oid in enumerate(found):
+            st = None
+            if i < 5:
+                try:
+                    d = self.t._logged("order_details", lambda o=oid: client.order_details(self.t._hash, o))
+                    st = d.json().get("status") if d.status_code == 200 else None
+                except Exception:
+                    st = None
+            if st not in TERMINAL:
+                out.append(oid)
+        return out
 
     snapshot = None          # set by the routes: the poller's merged orders
     sweep_fresh = None       # set by the routes: whether the poller's 59-day working-order sweep is current
@@ -642,9 +656,11 @@ class SpreadDesk:
         q = self.held_quotes(symbol) if self.held_quotes else None
         return q if q else self.t.quote(symbol, max_age=QUOTE_AGE)
 
-    def close_plan(self, spread_id: str, entry: str = "mid", limit_price=None, fresh: bool = False) -> dict:
+    def close_plan(self, spread_id: str, entry: str = "mid", limit_price=None, fresh: bool = False,
+                   cap: bool = False) -> dict:
         """The paired close the Close button would send: net mid and natural from fresh leg quotes,
-        the limit, and the open P&L against the entry limit."""
+        the limit, and the open P&L against the entry limit. cap (the app stop): a price past the strike
+        width becomes the width (the max loss), instead of an error that would leave the spread open."""
         sp = self.book.get(spread_id) if self.book else None
         if not sp:
             return {"ok": False, "errors": ["No such spread."]}
@@ -656,7 +672,9 @@ class SpreadDesk:
         qn, qf = (self.t.quote(l["symbol"], max_age=0) if fresh else self._held_quote(l["symbol"]) for l in (near, far))
         width = _d(t.get("width"))
         out = {"ok": False, "errors": [], "spread_id": spread_id, "state": sp["state"], "entry": entry,
-               "width": _f(width), "entry_limit": _f(_d(t.get("entry_limit")))}
+               "width": _f(width), "entry_limit": _f(_d(t.get("entry_limit"))),
+               # Also on a plan with an error (no quote, no typed limit): the page must never read that as "no target".
+               "working": self.working_orders(sp)}
         n = nets(qn, qf)
         if not n or width is None:
             out["errors"].append("no bid / ask on a leg right now" if not n else "the ticket record is missing")
@@ -674,13 +692,14 @@ class SpreadDesk:
         else:
             price = on_step(n["mid"] if entry == "mid" else natural, step, up=not debit)
         price = max(price, step)
+        if cap:
+            price = min(price, width)
         if price > width:
             out["errors"].append(f"the limit is above the strike width {width:.2f}")
             return out
         el = _d(t.get("entry_limit"))
         held = self.book.held_units(sp)
         pnl = None if el is None else ((n["mid"] - el) if debit else (el - n["mid"])) * MULT * Decimal(str(held))
-        out["working"] = self.working_orders(sp)
         out.update({"ok": True, "limit": _f(price), "mid": _f(n["mid"]), "natural": _f(natural), "step": _f(step),
                     "open_pnl_mid": _f(pnl), "side": "sell" if debit else "buy", "held": held})
         return out
@@ -758,6 +777,11 @@ class SpreadDesk:
     def _close_locked(self, sp: dict, req: dict, sent: dict) -> dict:
         sid = sp["spread_id"]
         moved_rest = None
+        if req.get("reprice") and sp["state"] != "CLOSING" and not req.get("price_at_send"):
+            # The button said "Move close": with no close working any more (it filled, or was cancelled) the
+            # same click would send a NEW close, of everything left.
+            return {"ok": False, "spread_id": sid, "error": "The close you wanted to move is no longer working (this "
+                                                            f"spread is {sp['state']}). Nothing was sent: check what is left."}
         if req.get("reprice") and sp["state"] == "CLOSING" and not sp.get("hold"):
             # Move a working close: cancel it, and only once Schwab confirms it CANCELED with nothing
             # filled, send the new one through every check below. Never two closes working at once. It
@@ -770,7 +794,7 @@ class SpreadDesk:
             moved_rest = int(round(float(c.get("want") or 0) - float(c.get("filled") or 0)))
             self.book.set_state(sid, "OPEN", "close canceled to move its price")
             sp = self.book.get(sid)
-            if moved_rest < 1 and req.get("qty") is None:
+            if moved_rest < 1 and not req.get("price_at_send"):
                 return {"ok": False, "spread_id": sid, "error": "The old close had nothing left to move: check the spread."}
         if sp["state"] != "OPEN" or sp.get("hold"):
             return {"ok": False, "spread_id": sid, "error": f"Only an OPEN spread can be closed (this one is "
@@ -800,13 +824,22 @@ class SpreadDesk:
             return {"ok": False, "spread_id": sid, "error": f"The ledger holds {units:g} spreads: nothing to close "
                                                             "as one order. Check thinkorswim."}
         units = int(round(units))
-        qty = self._want_qty(req, min(moved_rest, units) if moved_rest is not None and req.get("qty") is None else units)
+        # A moved close never sends more than the old one had left, whatever size its button showed (the app's
+        # own stop is the exception: it closes everything).
+        top = min(moved_rest, units) if moved_rest is not None and not req.get("price_at_send") else units
+        qty = self._want_qty(req, top)
+        if moved_rest is not None and qty is not None and not req.get("price_at_send"):
+            qty = min(qty, top)
         if qty is None or not (1 <= qty <= units):
             return {"ok": False, "spread_id": sid, "error": f"Close 1 to {units} spreads."}
         done, retarget = frozenset({sent["close_canceled"]} if sent.get("close_canceled") else ()), None
         if tgt is not None:
             done = done | {sp["target_order_id"]}
         if rest_t and qty + rest_t > units:
+            other = self._working_on(client, syms, exclude=done)
+            if other:         # said before the target is touched: it must not be cancelled for nothing
+                return {"ok": False, "spread_id": sid, "error": f"Working order(s) {', '.join(map(str, other))} touch "
+                                                                "this spread's contracts: cancel them first."}
             # The target and this close would cover more than is held: cancel the target first, and
             # confirm it (Schwab must show it final). Whatever it filled is recorded and not closed again;
             # a partial close puts the same target back on what stays open.
@@ -1088,7 +1121,7 @@ class SpreadDesk:
     def _stop_price(self, spread_id: str, debit: bool) -> Decimal | None:
         """The stop's close price: natural read now, plus STOP_TOLERANCE grid steps, never past the max
         loss (a credit spread's width, a debit spread's smallest step)."""
-        p = self.close_plan(spread_id, "natural", fresh=True)
+        p = self.close_plan(spread_id, "natural", fresh=True, cap=True)
         if not p["ok"]:
             return None
         nat, step, width = Decimal(p["natural"]), Decimal(p["step"]), Decimal(p["width"])

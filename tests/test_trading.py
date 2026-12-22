@@ -423,6 +423,10 @@ class Broker(FakeClient):
         rows = [o for o in self.orders.values() if status is None or o.get("status") == status]
         return JsonResp(200, rows)
 
+    def preview_order(self, _h, order):
+        """Schwab's preview accepts by default (Set stop over a working target asks it first)."""
+        return JsonResp(200, {"orderValidationResult": {"rejects": []}})
+
     def replace_order(self, _h, oid, body):
         """Like Schwab/thinkorswim: old stop or target REPLACED, the new one added to the same OCO."""
         self.replaced = getattr(self, "replaced", []) + [(oid, body)]
@@ -1296,8 +1300,8 @@ def test_status_polling_is_not_sent_during_a_429_pause(trader, monkeypatch):
     monkeypatch.setattr(trading.time, "sleep", lambda s: None)
     r = trader.take_partial("MXR", 0.5, None, [], set(), mode="market")
     assert asked == []                                   # no detail polling during the pause
-    stop = trader._client.placed[-1]["childOrderStrategies"][1]
-    assert stop["orderLegCollection"][0]["quantity"] == 29 and r["unresolved_close"]
+    stop = trader._client.placed[-1]              # not confirmed final: the stop goes back alone (ADSK)
+    assert stop["orderType"] == "STOP" and stop["orderLegCollection"][0]["quantity"] == 29 and r["unresolved_close"]
 
 
 def test_rebuild_during_a_pause_waits_at_most_once(trader, monkeypatch):
@@ -1308,7 +1312,7 @@ def test_rebuild_during_a_pause_waits_at_most_once(trader, monkeypatch):
     monkeypatch.setattr(trading.time, "sleep", lambda s: slept.append(s))
     trader.take_partial("MXR", 0.5, None, [], set(), mode="market")
     assert sum(slept) <= 5.0 * 3 + 1          # a few bounded position/order reads, never a 30 s hold
-    assert trader._client.placed[-1]["orderStrategyType"] == "OCO"
+    assert trader._client.placed[-1]["orderType"] == "STOP"   # unconfirmed partial: the stop alone (ADSK)
 
 
 def test_partial_at_bid_and_ask_uses_the_literal_price(trader, monkeypatch):
@@ -1401,7 +1405,7 @@ def test_option_set_target_refuses_an_off_grid_price(trader, monkeypatch):
     target, stop = order["childOrderStrategies"]
     assert target["price"] == "0.95" and stop["stopPrice"] == "0.30"
     assert target["orderLegCollection"][0]["instruction"] == "SELL_TO_CLOSE"
-    assert trader._client.previewed == []                     # a fixed stop needs no preview
+    assert trader._client.previewed == [order]   # a stop + target OCO over working exits asks the preview first (2026-12-21)
 
 
 def test_option_target_in_r_uses_the_frozen_premium_basis(trader, monkeypatch):
@@ -1461,11 +1465,22 @@ def test_option_trail_without_a_clear_preview_is_refused(trader, monkeypatch, kw
     assert "did not confirm" in r["error"]                    # unclear, not "Schwab does not accept"
 
 
-def test_stock_trail_is_not_previewed(trader, monkeypatch):
+def test_stock_trail_over_a_target_asks_the_preview_first(trader, monkeypatch):
+    # 2026-12-21 (audit M1): a trail + target OCO over the working exits can be refused as oversold.
     _quote_mark(trader, monkeypatch)
     trader._client = Broker([_mu_oco()])
-    trader._client.preview_order = lambda *a: pytest.fail("a stock trail must not need a preview")
+    seen = []
+    trader._client.preview_order = lambda h, o: (seen.append(o), JsonResp(200, {"orderValidationResult": {"rejects": []}}))[1]
     assert trader.set_trail("MXR", "$", 2.5, "MARK", [], set(), None)["ok"]
+    assert len(seen) == 1 and seen[0]["orderStrategyType"] == "OCO"
+
+
+def test_stock_trail_refused_by_the_preview_sends_nothing(trader, monkeypatch):
+    _quote_mark(trader, monkeypatch)
+    trader._client = Broker([_mu_oco()])
+    trader._client.preview_order = lambda h, o: Resp(400, text="oversold/overbought position")
+    r = trader.set_trail("MXR", "$", 2.5, "MARK", [], set(), None)
+    assert not r["ok"] and trader._client.placed == [] and "Nothing was sent" in r["error"], r
 
 
 def test_option_auto_breakeven_rounds_up_to_the_nickel(trader, monkeypatch):
@@ -2371,7 +2386,8 @@ def test_page_scripts_parse():
     html = (root / "static" / "index.html").read_text(encoding="utf-8")
     scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
     scripts += [(root / f).read_text(encoding="utf-8") for f in
-                ("static/cockpit.js", "spreads/static/spreads.js", "journal/static/journal.js") if (root / f).exists()]
+                ("static/cockpit.js", "spreads/static/spreads.js", "journal/static/journal.js", "pad/static/pad.js",
+                 "charts/static/charts.js", "charts/static/chartcell.js", "watch/static/watch.js") if (root / f).exists()]
     for js in scripts:
         r = subprocess.run([node, "-e", "new Function(require('fs').readFileSync(0, 'utf8'))"], input=js,
                            capture_output=True, text=True, encoding="utf-8")

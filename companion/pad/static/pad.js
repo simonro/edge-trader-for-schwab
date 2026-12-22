@@ -954,6 +954,7 @@
   // ---- hook into the page's render ----------------------------------------------------------------------
   const base = render;
   render = function (st) {
+    if (renderHeld()) return;
     base(st);
     const rev = st?.ui?.prefs_rev;
     if (P.layout && rev !== undefined && rev !== P.prefsRev && !P.edit) { P.prefsRev = rev; loadLayout(); }

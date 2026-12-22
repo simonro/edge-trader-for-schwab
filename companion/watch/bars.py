@@ -210,6 +210,16 @@ class BarStore:
                 self._syms[best].tried_at = now
             return best
 
+    def first_read_waiting(self) -> bool:
+        """True while a symbol on screen has no candles from Schwab yet and may be asked for now."""
+        with self._lock:
+            now = self._mono()
+            for sym, s in self._syms.items():
+                seen = max(self._viewed.get(sym, float("-inf")), self._visible.get(sym, float("-inf")))
+                if not s.seeded and now - seen <= VIEWED_FOR and (s.tried_at is None or now - s.tried_at >= SEED_RETRY):
+                    return True
+            return False
+
     def history_range(self, symbol: str) -> dict:
         """What to ask Schwab for: SEED_DAYS the first time, then only the last half hour (Schwab
         answers that with today so far)."""

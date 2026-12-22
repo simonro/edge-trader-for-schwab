@@ -331,6 +331,9 @@ def opening_inventory(fills: list[Fill], prev_session: dict[str, tuple[float, fl
     Futures are skipped: Schwab never reports futures positions.
     """
     before: dict[str, float] = defaultdict(float)
+    run: dict[str, float] = {}           # today's running quantity, starting from the fills before today
+    closed_today: set[str] = set()
+    run_done: set[str] = set()           # reached or crossed zero already: later fills are other trades
     meta: dict[str, tuple[str, str, float]] = {}
     for f in fills:
         if f.asset_type == "FUTURE":
@@ -338,8 +341,21 @@ def opening_inventory(fills: list[Fill], prev_session: dict[str, tuple[float, fl
         meta[f.symbol] = (f.asset_type, f.underlying, f.multiplier)
         if f.day < today:
             before[f.symbol] += f.qty
+        elif abs(before.get(f.symbol, 0.0)) > EPS:
+            # Schwab drops a position from the account once it is closed, so an app started afterwards has
+            # no "yesterday" for it. Fills that take exactly what the history says was held to zero today
+            # are that position being closed, not a new one.
+            if f.symbol in run_done:
+                continue
+            run[f.symbol] = run.get(f.symbol, before[f.symbol]) + f.qty
+            if abs(run[f.symbol]) < EPS:
+                closed_today.add(f.symbol)
+            if run[f.symbol] * before[f.symbol] < EPS:
+                run_done.add(f.symbol)
     out: dict[str, Opening] = {}
     for sym in set(before) | set(prev_session):
+        if sym not in prev_session and sym in closed_today:
+            continue                     # held at yesterday's close, all of it from fills we have
         prev_qty, basis = prev_session.get(sym, (0.0, None))
         qty = prev_qty - before.get(sym, 0.0)
         if abs(qty) < EPS:

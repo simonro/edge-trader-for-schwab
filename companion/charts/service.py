@@ -137,10 +137,18 @@ class Charts:
 
     # ---- price history: the poller makes the request, this only says which ---------------------
 
-    def history_want(self) -> tuple[str, dict] | None:
+    def _tell_on_screen(self) -> None:
         with self._lease_lock:
             focused, visible = self.leases.focused(), self.leases.visible()
         self.bars.on_screen(focused, visible)
+
+    def history_first(self) -> bool:
+        """A chart on screen still has no candles from Schwab."""
+        self._tell_on_screen()
+        return self.bars.first_read_waiting() or self.daily.first_read_waiting()
+
+    def history_want(self) -> tuple[str, dict] | None:
+        self._tell_on_screen()
         if self._daily_turn:
             got = self._want_daily()
             if got:

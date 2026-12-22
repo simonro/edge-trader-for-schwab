@@ -34,10 +34,17 @@
     #sp-prevmsg:empty, #sp-msg:empty { display: none; }
     .sp-act #sp-prev { height: 46px; padding: 0 14px; }
     #ticket.spread-mode #t-spread { display: flex; }
+    /* Compact controls in Spread mode (Simon, 2026-12-21): the room goes to a taller payoff chart. */
+    #ticket.spread-mode .ph { min-height: 32px; padding: 5px 12px; }
+    #ticket.spread-mode .ph .armchip { height: 24px; font-size: 11.5px; }
+    #ticket.spread-mode .seg.full { height: 30px; }
+    #ticket.spread-mode .seg.full button { height: 24px; font-size: 12px; }
+    #ticket.spread-mode #t-spread .in { height: 30px; font-size: 13.5px; }
+    #ticket.spread-mode #t-spread { gap: 6px; }
     #sp-chain tr.far td { background: rgba(229,83,75,.12); color: #fff; }
     #sp-chain tr.near td { background: var(--blue-bg); color: #fff; }
-    #sp-width { flex-wrap: wrap; gap: 4px; min-width: 0; }
-    #sp-width .btn { height: 28px; padding: 0 6px; font-size: 12px; flex: none; }
+    #sp-width { flex-wrap: nowrap; gap: 4px; min-width: 0; }
+    #sp-width .btn { height: 28px; padding: 0 6px; font-size: 12px; flex: 1 1 0; min-width: 0; white-space: nowrap; }
     #sp-width .btn small { margin-left: 2px; }
     #sp-go { height: 46px; font-size: 15px; width: 100%; }
     #sp-why { font-size: 12.5px; line-height: 1.45; }
@@ -92,12 +99,11 @@
     </div>
     <div class="fld"><span class="lbl sp-explbl">Expiry<span class="tk-name" id="sp-name"></span></span><div class="expchips" id="sp-exp"><span class="mut" style="font-size:12px">Type the underlying.</span></div></div>
     <div class="hint" id="sp-how"></div>
+    <div class="fld"><span class="lbl">Strikes</span><div class="seg full" id="sp-nk" title="How many strikes around the money to list (All: every strike of the expiry)"><button type="button" data-v="10">10</button><button type="button" data-v="20">20</button><button type="button" data-v="40">40</button><button type="button" data-v="all">All</button></div></div>
     <div class="chain" id="sp-chain"><div class="empty">Pick an expiry.</div></div>
-    <div class="row2">
     <div class="fld"><span class="lbl">Width (the other strike)</span><div class="chips" id="sp-width"><span class="mut" style="font-size:12px">Pick a strike first.</span></div></div>
     <div class="fld"><span class="lbl">Net price<span class="sp-q" tabindex="0" aria-label="What Mid, Natural and Lmt mean">?<span class="sp-tip">${
       ["mid", "natural", "limit"].map(k => `<div>${esc(PRICE_HELP[k]).replace(/^(\w+):/, "<b>$1:</b>")}</div>`).join("")}</span></span></span><div class="seg full" id="sp-entry"><button type="button" data-v="mid" class="on" title="Halfway between each leg's bid and ask: a better price, but it may not fill">Mid</button><button type="button" data-v="natural" title="The market's price right now on both legs (sell at the bid, buy at the ask): priced to fill at once">Natural</button><button type="button" data-v="limit" title="Your own net price: fills at that price or better">Lmt</button></div></div>
-    </div>
     <div class="fld" id="sp-lmtfld" style="display:none"><span class="lbl">Limit (net per spread)</span><input class="in" id="sp-lmt" inputmode="decimal" autocomplete="off" placeholder="net price"></div>
     <div class="row2">
       <div class="fld"><span class="lbl">Size by</span><div class="seg full" id="sp-size"><button type="button" data-v="qty" class="on">Quantity</button><button type="button" data-v="risk">Risk $</button></div></div>
@@ -107,9 +113,9 @@
       <div class="chips"><span class="chips" id="sp-risk" style="flex:1"></span><input class="in" id="sp-riskc" inputmode="decimal" placeholder="other $" style="width:90px"></div></div>
     <div class="planbox" id="sp-why" style="display:none"></div>
     <div class="planbox" id="sp-calc"><span class="mut">Pick the underlying, expiry and strikes.</span></div>
-    <div class="sp-act"><button type="button" class="btn spx" id="sp-prev">Check with Schwab</button><button id="sp-go" class="btn buy spx" type="button" disabled>Send spread</button></div>
+    <div class="t-foot"><div class="sp-act"><button type="button" class="btn spx" id="sp-prev">Check with Schwab</button><button id="sp-go" class="btn buy spx" type="button" disabled>Send spread</button></div>
     <div class="tk-msg" id="sp-prevmsg"></div>
-    <div class="tk-msg" id="sp-msg"></div>
+    <div class="tk-msg" id="sp-msg"></div></div>
     <div class="hint">DAY limit, up to 20. No stop at Schwab: the most it can lose is the max loss.</div>`;
   asset.insertAdjacentElement("afterend", box);
 
@@ -163,7 +169,8 @@
   function renderWidths() {
     const el = $("sp-width");
     if (!S.near) { el.innerHTML = `<span class="mut" style="font-size:12px">Pick a strike first.</span>`; return; }
-    const out = outward(S.near).slice(0, 4);
+    const all = outward(S.near), out = all.slice(0, 4);
+    if (S.far && !out.some(r => r.symbol === S.far.symbol) && all.some(r => r.symbol === S.far.symbol)) out[3] = S.far;  // a far leg picked in the chain stays visible
     if (!out.length) { el.innerHTML = `<span class="mut" style="font-size:12px">No strike further out in this list.</span>`; return; }
     el.innerHTML = out.map(r => `<button type="button" class="btn${S.far && S.far.symbol === r.symbol ? " on" : ""}" data-sym="${esc(r.symbol)}">${fmtK(Math.abs(r.strike - S.near.strike))} <small class="mut">${fmtK(r.strike)}</small></button>`).join("");
   }
@@ -203,7 +210,7 @@
     if (!quiet) { S.chain = null; renderChain(); }
     const seq = ++S.chainSeq, key = `${S.und}|${S.exp}|${S.pc}`;
     try {
-      const r = await post("/api/ticket/chain", {underlying: S.und, expiration: S.exp, put_call: S.pc, strikes: 24});
+      const r = await post("/api/ticket/chain", {underlying: S.und, expiration: S.exp, put_call: S.pc, strikes: spN()});
       if (seq !== S.chainSeq || key !== `${S.und}|${S.exp}|${S.pc}`) return;
       if (!r.ok) { if (!quiet) S.chain = {error: r.error || "no strikes"}; }
       else { S.chain = r; S.chainAt = Date.now(); }
@@ -213,6 +220,16 @@
     renderChain(); if (quiet) el.scrollTop = top;
     renderWidths(); showName();
   }
+  // Strike count, shared with the Option ticket (localStorage chainStrikes, 2026-12-21). Picked strikes stay picked.
+  const spN = () => (window.chainN ? window.chainN() : "20");
+  function paintSpNk() { [...$("sp-nk").children].forEach(x => x.classList.toggle("on", x.dataset.v === spN())); }
+  paintSpNk();
+  $("sp-nk").addEventListener("click", e => {
+    const b = e.target.closest("button"); if (!b || b.dataset.v === spN()) return;
+    localStorage.setItem("chainStrikes", b.dataset.v); paintSpNk();
+    if (window.paintNk) window.paintNk();
+    loadChain(); renderWidths();
+  });
   let undTimer = null;
   $("sp-und").addEventListener("input", () => { clearTimeout(undTimer); undTimer = setTimeout(loadExps, 400); });
   $("sp-exp").addEventListener("click", e => {
@@ -225,12 +242,17 @@
   });
   $("sp-kind").addEventListener("click", e => {
     const b = e.target.closest("button"); if (!b || b.dataset.v === S.kind) return;
-    S.kind = b.dataset.v; seg("sp-kind", S.kind); renderHow(); renderChain(); edited();
+    S.kind = b.dataset.v; seg("sp-kind", S.kind); renderHow(); renderChain(); renderWidths(); edited();
   });
   $("sp-chain").addEventListener("click", e => {
     const tr = e.target.closest("tr.row"); if (!tr) return;
     const r = rows().find(x => x.symbol === tr.dataset.sym); if (!r) return;
     if (S.far && r.symbol === S.far.symbol) return;
+    // Simon, 2026-12-21: a click further out than the near leg picks the far leg (the width); a click toward the
+    // money moves the near leg. Shift+click always moves the near leg (to move it further out).
+    if (S.near && !e.shiftKey && r.symbol !== S.near.symbol && outward(S.near).some(x => x.symbol === r.symbol)) {
+      S.far = r; renderChain(); renderWidths(); edited(); return;
+    }
     S.near = r;
     const out = outward(r);
     if (!S.far || !out.some(x => x.symbol === S.far.symbol)) S.far = out[0] || null;   // narrowest by default
@@ -301,10 +323,12 @@
     const exp = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
     const above = call ? "below" : "above", beyond = call ? "above" : "below";
     const lines = [];
+    // Two lines (Simon, 2026-12-21): the outcome, then the facts. The expiry is on its chip; the tooltip has the date.
+    const one = `style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="Expires ${exp}"`;
     if (p.kind === "CREDIT")
-      lines.push(`<div>Collect <b>${money(Number(p.max_gain), false)}</b>, kept if ${sym} is <b>${above} ${kn}</b> on ${exp}. Max loss <b class="neg">${money(Number(p.max_loss), false)}</b> at or ${beyond} ${kf}.</div>`);
+      lines.push(`<div ${one}>Collect <b>${money(Number(p.max_gain), false)}</b> <b>${above} ${kn}</b> · max loss <b class="neg">${money(Number(p.max_loss), false)}</b> ${beyond} ${kf}</div>`);
     else
-      lines.push(`<div>Pay <b>${money(Number(p.max_loss), false)}</b> (the max loss). Max gain <b class="pos">${money(Number(p.max_gain), false)}</b> at or ${call ? "above" : "below"} ${kf} on ${exp}.</div>`);
+      lines.push(`<div ${one}>Pay <b>${money(Number(p.max_loss), false)}</b> (max loss) · max gain <b class="pos">${money(Number(p.max_gain), false)}</b> ${call ? "above" : "below"} ${kf}</div>`);
     const facts = [`Breakeven <b>${p.breakeven}</b>`];
     if (und) {
       const be = Number(p.breakeven), pct = (und - be) / und * 100, bull = st.bias === "BULLISH", room = bull ? pct : -pct;
@@ -312,15 +336,20 @@
     }
     const short = rows().find(r => r.symbol === (p.kind === "CREDIT" ? n.symbol : f.symbol));
     if (short && short.delta != null)
-      facts.push(`<span class="mut" title="The market's rough odds that the short ${kind1(p, short)} finishes in the money">short Δ ${Math.abs(short.delta).toFixed(2)} (~${Math.round(Math.abs(short.delta) * 100)}% ITM)</span>`);
-    lines.push(`<div>${facts.join(" · ")}</div>`);
+      facts.push(`<span class="mut" title="The market's rough odds that the short ${kind1(p, short)} finishes in the money">short Δ ${Math.abs(short.delta).toFixed(2)}</span>`);
+    lines.push(`<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${facts.join(" · ")}</div>`);
     return lines.join("");
   }
   const kind1 = (p, r) => `${fmtK(r.strike)}${p.put_call === "CALL" ? "C" : "P"}`;
   function renderPlan() {
     const p = S.plan, calc = $("sp-calc"), go = $("sp-go"), why = $("sp-why");
     const live = HEALTH === "live";
-    const w = p && p.ok ? whyHtml(p) : "";
+    // The payoff at expiry (Simon, 2026-12-21) sits with the plain-English check: one picture, nothing sent.
+    const w = p && p.ok ? whyHtml(p) + (window.payoffSvg ? window.payoffSvg({
+      legs: (p.legs || []).map(l => ({pc: p.put_call, k: Number(l.strike), side: l.side === "SHORT" ? -1 : 1})),
+      net: (p.kind === "CREDIT" ? -1 : 1) * Number(p.limit), qty: Number(p.qty) || 1, mult: 100,
+      und: S.chain && !S.chain.error && S.chain.underlying === p.underlying ? Number(S.chain.underlying_price) : 0,
+      bare: true, h: 150}) : "") : "";
     why.style.display = w ? "" : "none"; why.innerHTML = w;
     if (!p) { calc.innerHTML = `<span class="mut">Pick the underlying, expiry and strikes.</span>`; }
     else if (!p.legs && !p.ok) { calc.innerHTML = (p.errors || []).map(e => `<div class="err">${esc(e)}</div>`).join("") || `<span class="mut">...</span>`; }
@@ -478,7 +507,7 @@
         <span class="pl ${cls(pnl)}">${pnl == null ? "-" : money(pnl)}</span></div>
       <div class="r2"><span>${esc(pt.date)} ${esc(pt.strikes)} · ${t.entry != null ? Number(t.entry).toFixed(2) : "?"} / ${v == null ? "-" : v.toFixed(2)}</span>
         <span class="held">${r == null ? "" : `<span class="num ${cls(r)}">${fmtR(r)}</span>`}</span></div>
-      <div class="r3"><span class="num">Max loss ${t.max_loss != null ? money(t.max_loss, false) : "?"}${dte(sp) != null ? ` · ${dte(sp)}d` : ""}</span>
+      ${spMini(sp, t, v)}<div class="r3"><span class="num">Max loss ${t.max_loss != null ? money(t.max_loss, false) : "?"}${dte(sp) != null ? ` · ${dte(sp)}d` : ""}</span>
         <span class="tag ${TAGS[sp.state] || ""}"${sp.outside ? ` title="Opened outside Edge Trader. Select it to manage it as a spread."` : ""}>${sp.outside ? "NOT MANAGED" : esc(sp.state.replace("_", " "))}</span></div></div>`;
   }
   // A split one keeps a way back, under the list.
@@ -532,9 +561,11 @@
   }
 
   // Watch-only stop: the app watches the spread's net mid and says "would stop out"; it never sends.
-  function stopRow(sp) {
+  // stopParts / targetParts / closeParts make each control ONCE: the rows (Cockpit) and One screen's cards only
+  // lay them out, so a button is on or off by the same rule in both.
+  function stopParts(sp) {
     const s = sp.stop;
-    if (sp.state !== "OPEN" && !s) return "";
+    if (sp.state !== "OPEN" && !s) return null;
     const p = W.splan && W.splan.key === stopKey() ? W.splan : null;
     if (W.ssendFor !== (s ? s.set_at : null)) { W.ssend = !!(s && s.send); W.ssendFor = s ? s.set_at : null; }   // the switch shows the stop's own choice
     const toggle = s && p && p.ok && Number(s.price).toFixed(2) === p.limit && !!s.send !== W.ssend;
@@ -544,13 +575,21 @@
       : s.status === "paused" ? `<span class="mut">Paused: ${esc(s.detail)}.</span> `
       : s.status === "fired" ? `<span class="neg"><b>${s.send ? "Stop hit" : "Would have stopped out"}</b> at mid ${Number(s.fired_mid).toFixed(2)}.</span> `
       : s.status === "sent" ? `<span class="${outcomeOf(s) === "sent" ? "amb" : "neg"}"><b>Stop used</b> (${outcomeOf(s)}): ${esc(sentText(s))}.</span> ` : "";
+    const btn = (c, label) => `<button type="button" class="btn ${c}spx" data-spw="stopset" data-limit="${esc(p && p.ok ? p.limit : "")}"${can || (toggle && sp.state === "OPEN") ? "" : " disabled"}>${toggle ? (W.ssend ? "Turn Send on" : "Turn Send off") : label}</button>`;
+    return {s, p, now, open: sp.state === "OPEN", btn,
+      seg: `<div class="seg">${["0.5", "0.75"].map(v =>
+          `<button type="button" data-spsr="${v}" class="${!W.sprice && W.sr === v ? "on" : ""}">-${v}R</button>`).join("")}</div>`,
+      box: `<input class="in ms-input sp-spx" inputmode="decimal" placeholder="or price" value="${esc(W.sprice)}" style="width:84px">`,
+      chk: `<label class="mut" style="font-size:12px;display:inline-flex;gap:4px;align-items:center" title="When it fires, the app sends ONE close of all the spread holds"><input type="checkbox" class="sp-ssend"${W.ssend ? " checked" : ""}> Send when hit</label>`,
+      clear: s ? `<button type="button" class="btn spx" data-spw="stopclear">Remove stop</button>` : ""};
+  }
+  function stopRow(sp) {
+    const x = stopParts(sp);
+    if (!x) return "";
+    const {s, p, now} = x;
     return `<div class="arow"><div class="al">Stop<small>${(s ? s.send : W.ssend) ? "app-watched, sends" : "app watch only"}</small></div><div class="ctl">
-        ${sp.state === "OPEN" ? `<div class="seg">${["0.5", "0.75"].map(v =>
-          `<button type="button" data-spsr="${v}" class="${!W.sprice && W.sr === v ? "on" : ""}">-${v}R</button>`).join("")}</div>
-        <input class="in ms-input sp-spx" inputmode="decimal" placeholder="or price" value="${esc(W.sprice)}" style="width:84px">
-        <label class="mut" style="font-size:12px;display:inline-flex;gap:4px;align-items:center" title="When it fires, the app sends ONE close of all the spread holds"><input type="checkbox" class="sp-ssend"${W.ssend ? " checked" : ""}> Send when hit</label>
-        <button type="button" class="btn spx" data-spw="stopset" data-limit="${esc(p && p.ok ? p.limit : "")}"${can || (toggle && sp.state === "OPEN") ? "" : " disabled"}>${toggle ? (W.ssend ? "Turn Send on" : "Turn Send off") : p && p.ok ? `${s ? "Move stop to" : "Watch stop at"} ${p.limit}${s && !!s.send !== W.ssend ? (W.ssend ? " (Send on)" : " (Send off)") : ""}` : s ? "Move stop" : "Watch stop"}</button>` : ""}
-        ${s ? `<button type="button" class="btn spx" data-spw="stopclear">Remove stop</button>` : ""}</div>
+        ${x.open ? x.seg + x.box + x.chk + x.btn("", p && p.ok ? `${s ? "Move stop to" : "Watch stop at"} ${p.limit}${s && !!s.send !== W.ssend ? (W.ssend ? " (Send on)" : " (Send off)") : ""}` : s ? "Move stop" : "Watch stop") : ""}
+        ${x.clear}</div>
       <div class="why" style="margin-top:6px">${now}${sp.state !== "OPEN" ? "" : !p ? "Pricing..." : !p.ok ? `<span class="neg">${esc((p.errors || []).join("; "))}</span>`
         : `${p.side === "buy" ? "cost to close" : "value"} reaches ${p.limit}: ${fmtR(-p.r)}, ${money(Number(p.gross))} before fees`}.
         ${(sp.state === "OPEN" ? W.ssend : s && s.send) ? `<b class="neg">Send when hit:</b> when it fires, the app cancels the target and any working close, then sends ONE close of everything this spread holds at natural plus 2 steps (never past the max loss). Once, never retried, only while the app runs.`
@@ -625,21 +664,28 @@
   }
 
   // GTC profit target: a paired close resting at Schwab at a share of the max gain (or a typed price).
-  function targetRow(sp) {
-    if (sp.state !== "OPEN") return "";
+  function targetParts(sp) {
+    if (sp.state !== "OPEN") return null;
     const p = W.tplan && W.tplan.key === targetKey() ? W.tplan : null;
     const cp = W.plan && W.plan.key === closeKey() ? W.plan : null;
     const tw = ((cp && cp.working) || []).find(w => w.role === "target");
     const live = HEALTH === "live", open = !!lastState?.trading?.market_open;
     const b = p && p.ok ? banked(sp, lastState, Number(p.limit)) : null;
-    const label = p && p.ok ? `${tw ? "Move target to" : "Set target at"} ${p.limit}` : tw ? "Move target" : "Set target";
     const samePx = tw && p && p.ok && tw.price != null && Number(tw.price).toFixed(2) === p.limit;
+    return {p, tw, b, planned: !!cp,
+      seg: `<div class="seg">${["0.25", "0.5", "0.75"].map(v =>
+          `<button type="button" data-sptpct="${v}" class="${!W.tprice && W.tpct === v ? "on" : ""}">${Math.round(v * 100)}%</button>`).join("")}</div>`,
+      box: `<input class="in ms-input sp-tpx" inputmode="decimal" placeholder="or price" value="${esc(W.tprice)}" style="width:84px">`,
+      btn: (c, label) => `<button type="button" class="btn ${c}spx" data-spw="target" data-limit="${esc(p && p.ok ? p.limit : "")}"${p && p.ok && live && open && !BUSY.has(sp.spread_id) && !samePx ? "" : " disabled"}${samePx ? ' title="The target already works at this price"' : ""}>${BUSY.has(sp.spread_id) ? "Working..." : label}</button>`,
+      cancel: tw ? `<button type="button" class="btn danger spx" data-spw="canceltarget"${live && !BUSY.has(sp.spread_id) ? "" : " disabled"}>Cancel target</button>` : ""};
+  }
+  function targetRow(sp) {
+    const x = targetParts(sp);
+    if (!x) return "";
+    const {p, tw, b} = x;
     return `<div class="arow"><div class="al">Target<small>GTC, rests at Schwab</small></div><div class="ctl">
-        <div class="seg">${["0.25", "0.5", "0.75"].map(v =>
-          `<button type="button" data-sptpct="${v}" class="${!W.tprice && W.tpct === v ? "on" : ""}">${Math.round(v * 100)}%</button>`).join("")}</div>
-        <input class="in ms-input sp-tpx" inputmode="decimal" placeholder="or price" value="${esc(W.tprice)}" style="width:84px">
-        <button type="button" class="btn spx" data-spw="target" data-limit="${esc(p && p.ok ? p.limit : "")}"${p && p.ok && live && open && !BUSY.has(sp.spread_id) && !samePx ? "" : " disabled"}${samePx ? ' title="The target already works at this price"' : ""}>${BUSY.has(sp.spread_id) ? "Working..." : label}</button>
-        ${tw ? `<button type="button" class="btn danger spx" data-spw="canceltarget"${live && !BUSY.has(sp.spread_id) ? "" : " disabled"}>Cancel target</button>` : ""}</div>
+        ${x.seg}${x.box}${x.btn("", p && p.ok ? `${tw ? "Move target to" : "Set target at"} ${p.limit}` : tw ? "Move target" : "Set target")}
+        ${x.cancel}</div>
       <div class="why" style="margin-top:6px">${tw ? `<b>Target working</b> at ${Number(tw.price).toFixed(2)} GTC${tw.filled ? `, ${tw.filled} of ${tw.quantity} filled` : ""}. ` : ""}${
         !p ? "Pricing..." : !p.ok ? `<span class="neg">${esc((p.errors || []).join("; "))}</span>`
         : `${p.side === "buy" ? "buy back" : "sell"} at ${p.limit}: ${p.pct != null ? Math.round(p.pct * 100) + "% of the max gain" : ""}${p.r != null ? ", " + fmtR(p.r) : ""}${b ? ` · <b class="${cls(b.net)}">banks ${money(b.net)}</b> after fees` : ""} · entry ${p.entry} (${p.basis})${(p.warnings || []).map(w => ` · <span class="amb">${esc(w)}</span>`).join("")}`}</div></div>`;
@@ -659,18 +705,18 @@
       : n < all ? `<b>Cancels the target, then puts it back on the other ${all - n}.</b> ` : "<b>Cancels the target first.</b> ";
   }
 
-  function closeRow(sp) {
+  function closeParts(sp) {
     const p = W.plan && W.plan.key === closeKey() ? W.plan : null;
     const live = HEALTH === "live", open = !!lastState?.trading?.market_open;
     const work = (p && p.working) || [];
     const wc = work.find(w => w.role === "close"), we = work.find(w => w.role === "entry");
     const side = sp.kind.endsWith("DEBIT") ? "sell" : "buy back";
     if (CAN_CANCEL.has(sp.state) && sp.state !== "CLOSING") {
-      return `<div class="arow"><div class="al">Entry<small>DAY limit</small></div><div class="ctl">
-        <span class="why">Entry working${we && we.price != null ? ` at ${Number(we.price).toFixed(2)} ${sp.kind.endsWith("CREDIT") ? "credit" : "debit"}` : ""}${we && we.filled ? `, ${we.filled} of ${sp.qty} filled` : ""}: it fills at that price or better, or ends at the close.</span>
-        <span class="gap"></span><button type="button" class="btn danger spx" data-spw="cancel"${live ? "" : " disabled"}>${we && we.filled ? "Cancel the rest" : "Cancel entry"}</button></div></div>`;
+      return {entry: true, we,
+        text: `Entry working${we && we.price != null ? ` at ${Number(we.price).toFixed(2)} ${sp.kind.endsWith("CREDIT") ? "credit" : "debit"}` : ""}${we && we.filled ? `, ${we.filled} of ${sp.qty} filled` : ""}: it fills at that price or better, or ends at the close.`,
+        cancel: `<button type="button" class="btn danger spx" data-spw="cancel"${live ? "" : " disabled"}>${we && we.filled ? "Cancel the rest" : "Cancel entry"}</button>`};
     }
-    if (sp.state !== "OPEN" && sp.state !== "CLOSING") return "";
+    if (sp.state !== "OPEN" && sp.state !== "CLOSING") return null;
     const priced = p && p.ok;
     // Moving a close to the price it already works at would only cancel and resend it.
     const samePx = sp.state === "CLOSING" && priced && wc && wc.price != null && Number(wc.price).toFixed(2) === p.limit;
@@ -681,18 +727,188 @@
     const n = sp.state === "CLOSING" ? (rest > 0 ? rest : all) : q;
     const label = sp.state === "CLOSING" ? `Move close of ${n} to ${priced ? p.limit : "..."}`
       : q == null ? "Close ..." : `Close ${q === all ? (all > 1 ? "all " + all : "") : q + " of " + all} at ${priced ? p.limit : "..."}`.replace("Close  at", "Close at");
+    return {p, work, wc, side, all, q, n,
+      seg: `<div class="seg">${[["natural", "Natural"], ["mid", "Mid"], ["limit", "Lmt"]].map(([v, t]) =>
+          `<button type="button" data-spentry="${v}" class="${W.entry === v ? "on" : ""}">${t}</button>`).join("")}</div>`,
+      boxes: `${W.entry === "limit" ? `<input class="in ms-input sp-lmt" inputmode="decimal" placeholder="net" value="${esc(W.limit)}" style="width:84px">` : ""}
+        ${sp.state === "OPEN" && all > 1 ? `<input class="in ms-input sp-cqty" inputmode="numeric" placeholder="all ${all}" value="${esc(W.cqty)}" title="How many spreads to close (empty: all)" style="width:70px">` : ""}`,
+      btn: c => `<button type="button" class="btn ${c}danger-solid spx" data-spw="close" data-limit="${esc(priced ? p.limit : "")}" data-qty="${sp.state === "OPEN" ? (q != null ? q : "") : n}" data-move="${sp.state === "CLOSING" ? 1 : 0}"${priced && live && open && !BUSY.has(sp.spread_id) && !samePx && (sp.state !== "OPEN" || q != null) ? "" : " disabled"}${samePx ? ' title="The close is already working at this price"' : ""}>${BUSY.has(sp.spread_id) ? "Working..." : label}</button>`,
+      cancel: sp.state === "CLOSING" ? `<button type="button" class="btn sm danger spx" data-spw="cancel"${live ? "" : " disabled"}>Cancel close</button>` : ""};
+  }
+  function closeRow(sp) {
+    const x = closeParts(sp);
+    if (!x) return "";
+    if (x.entry) return `<div class="arow"><div class="al">Entry<small>DAY limit</small></div><div class="ctl">
+        <span class="why">${x.text}</span>
+        <span class="gap"></span>${x.cancel}</div></div>`;
+    const {p, work, wc, side, all, q, n} = x;
     return `<div class="arow"><div class="al">Close<small>both legs, one order</small></div><div class="ctl">
-        <div class="seg">${[["natural", "Natural"], ["mid", "Mid"], ["limit", "Lmt"]].map(([v, t]) =>
-          `<button type="button" data-spentry="${v}" class="${W.entry === v ? "on" : ""}">${t}</button>`).join("")}</div>
-        ${W.entry === "limit" ? `<input class="in ms-input sp-lmt" inputmode="decimal" placeholder="net" value="${esc(W.limit)}" style="width:84px">` : ""}
-        ${sp.state === "OPEN" && all > 1 ? `<input class="in ms-input sp-cqty" inputmode="numeric" placeholder="all ${all}" value="${esc(W.cqty)}" title="How many spreads to close (empty: all)" style="width:70px">` : ""}
-        <button type="button" class="btn danger-solid spx" data-spw="close" data-limit="${esc(priced ? p.limit : "")}" data-qty="${sp.state === "OPEN" && q != null ? q : ""}"${priced && live && open && !BUSY.has(sp.spread_id) && !samePx && (sp.state !== "OPEN" || q != null) ? "" : " disabled"}${samePx ? ' title="The close is already working at this price"' : ""}>${BUSY.has(sp.spread_id) ? "Working..." : label}</button></div>
+        ${x.seg}${x.boxes}${x.btn("")}</div>
       <div class="why" style="margin-top:6px">${!p ? "Quoting..." : !p.ok ? `<span class="neg">${esc((p.errors || []).join("; "))}</span>`
         : sp.state === "OPEN" && q == null ? `<span class="neg">Close 1 to ${all} spreads (empty: all).</span>`
         : `${tgtNote(work, n, all)}${side} ${n < all ? n + " of " + all + " " : ""}at ${p.limit} · mid ${p.mid} · natural ${p.natural}${(b => b ? ` · <b class="${cls(b.net)}">banks ${money(b.net)}</b> after about ${money(b.fees, false)} round-trip fees (${money(b.gross)} before fees)` : "")(banked(sp, lastState, Number(p.limit), n))} · ${W.entry === "natural" ? "natural is priced to fill at once (not guaranteed)" : "a limit at mid or your price can wait unfilled"} · DAY limit order`}</div>
       ${sp.state === "CLOSING" ? `<div class="warnline" style="margin-top:6px">Close working${wc && wc.price != null ? ` at ${Number(wc.price).toFixed(2)}` : ""}, not filled yet.
-        <button type="button" class="btn sm danger spx" data-spw="cancel"${live ? "" : " disabled"}>Cancel close</button></div>` : ""}</div>`;
+        ${x.cancel}</div>` : ""}</div>`;
   }
+
+  // ---- One screen (Simon, 2026-12-22): the spread in the stock layout ------------------------------
+  // Header, legs, the chart of the underlying (charts.js, lines from SPREAD_SHOWN), the R bar in the spread's own
+  // net price, then cards. Looks only: every control comes from the parts above, on the same handlers.
+  const isOne = () => !VIEW && !!window.ONE_ON && ONE_ON();
+  const f2 = v => v == null || !isFinite(v) ? "?" : Number(v).toFixed(2);
+  const INDEX_ROOTS = ["SPX", "NDX", "RUT", "XSP", "VIX", "DJX", "OEX", "XND", "MRUT"];       // as in trading.py
+  const chartSym = r => { const i = INDEX_ROOTS.find(x => r === x || r === x + "W" || r === x + "P"); return i ? "$" + i : r; };
+  let SP_AT = 0;                           // when a spread was last picked: a click brings its chart back
+  function strikesOf(sp) {
+    const m = sp.legs.map(l => /([CP])(\d{8})$/.exec(l.symbol.trim()));
+    if (m.length !== 2 || !m.every(Boolean)) return null;
+    const credit = sp.kind.endsWith("CREDIT"), [n, f] = m.map(x => +x[2] / 1000), cp = m[0][1];
+    return {n, f, cp, credit, call: cp === "C", loss: credit ? f : n, gain: credit ? n : f};
+  }
+  const shownSpread = st => !SPSEL || !st ? null : (st.spreads || []).find(x => x.spread_id === SPSEL) || outsideOf(st).find(x => x.spread_id === SPSEL) || null;
+  // What the main chart draws while a spread is on One screen: prices of the UNDERLYING only. The spread's stop,
+  // target and entry are net prices, so they never go on this chart.
+  window.SPREAD_SHOWN = () => {
+    const sp = isOne() && !(SEL && SEL !== LAST_SEL) ? shownSpread(lastState) : null;      // a position picked just now takes its place
+    if (!sp) return null;
+    const root = String(sp.underlying || parts(sp).root || "").toUpperCase().replace(/^\$/, ""), k = strikesOf(sp), be = terms(sp, lastState).breakeven;
+    const x = {symbol: chartSym(root), at: SP_AT, lines: [], bands: []};
+    if (!k) return x;
+    const name = (short, v) => `${short ? "Short" : "Long"} ${fmtK(v)}${k.cp}`;
+    x.lines = [{id: "sp-gain", kind: "up", price: k.gain, title: `${name(true, k.credit ? k.n : k.f)}, max gain at expiry`},
+               {id: "sp-loss", kind: "down", price: k.loss, title: `${name(false, k.credit ? k.f : k.n)}, max loss at expiry`}];
+    if (be != null && isFinite(be)) {
+      x.lines.push({id: "sp-be", kind: "", price: Number(be), title: "Breakeven at expiry"});
+      x.bands = [{kind: "up", a: Number(be), b: k.gain}, {kind: "down", a: Number(be), b: k.loss}];
+    }
+    return x;
+  };
+  // Where a net price sits between the max loss (left) and the max gain (right), in %.
+  function spanOf(sp, t) {
+    const w = Number(sp.ticket?.width), credit = sp.kind.endsWith("CREDIT");
+    if (!(w > 0) || t.entry == null || !isFinite(t.entry)) return null;
+    const e = Number(t.entry), one = credit ? w - e : e;
+    return {w, credit, e, X: v => Math.max(0, Math.min(100, (credit ? w - v : v) / w * 100)),
+            r: v => one > 0 ? (credit ? e - v : v - e) / one : null};
+  }
+  const workingTarget = sp => { const p = W.sid === sp.spread_id && W.plan && W.plan.key === closeKey() ? W.plan : null;
+    return ((p && p.working) || []).find(w => w.role === "target") || null; };
+  function spRuler(sp, t, v, r) {
+    const x = spanOf(sp, t);
+    if (!x) return `<div class="rnote">No entry price for this spread yet.</div>`;
+    const {w, credit, e, X} = x, tw = workingTarget(sp), rt = a => { const q = x.r(a); return q == null ? "" : `, ${fmtR(q)}`; };
+    const pts = [{v: credit ? w : 0, k: "orig", n: "max loss, -1R", c: "neg"}, {v: e, k: "entry", n: t.basis === "fill" ? "entry" : "entry limit", c: ""},
+                 {v: credit ? 0 : w, k: "tgt", n: `max gain${rt(credit ? 0 : w)}`, c: "pos"}];
+    if (sp.stop) pts.push({v: Number(sp.stop.price), k: "cur", n: `app stop${rt(Number(sp.stop.price))}`, c: "amb"});
+    if (tw && tw.price != null) pts.push({v: Number(tw.price), k: "tgt", n: `GTC target${rt(Number(tw.price))}`, c: "pos"});
+    for (const q of pts) { q.x = X(q.v); q.p = f2(q.v); }
+    pts.sort((a, b) => a.x - b.x);
+    const labs = [];                       // labels closer than 14% share one
+    for (const q of pts) { const l = labs[labs.length - 1]; if (l && q.x - l.x < 14) { l.p += " / " + q.p; l.n += " · " + q.n; } else labs.push({...q}); }
+    const last = labs[labs.length - 1]; if (labs.length > 1 && pts[pts.length - 1].x > 94) last.x = Math.max(last.x, 100);
+    const xe = X(e), xl = v == null ? null : X(v), up = xl != null && xl >= xe;
+    return `<div class="ruler" title="The spread's own net price, from its max loss to its max gain"><div class="track"></div>
+      <div class="zone risk" style="left:0;width:${xe}%"></div>
+      ${xl == null ? "" : `<div class="zone ${up ? "gain" : "loss"}" style="left:${Math.min(xe, xl)}%;width:${Math.abs(xl - xe)}%"></div>`}
+      ${pts.map(q => `<span class="mark ${q.k}" style="left:${q.x}%"></span>`).join("")}
+      ${xl == null ? "" : `<div class="now" style="left:${xl}%"></div><div class="chip ${up ? (xl - xe < .5 ? "flat" : "") : "neg"}" style="left:${xl}%;transform:translateX(${xl < 18 ? "-6%" : xl > 82 ? "-94%" : "-50%"})">${f2(v)}${r == null ? "" : " · " + fmtR(r)}</div>`}
+      ${labs.map((q, i) => `<div class="lab ${q.x < 6 ? "l" : i === labs.length - 1 && q.x > 94 ? "r" : ""}" style="left:${q.x}%"><div class="p ${q.c}">${q.p}</div><div class="n">${esc(q.n)}</div></div>`).join("")}</div>`;
+  }
+  function spMini(sp, t, v) {              // the list row's small bar, like a stock's
+    const x = isOne() ? spanOf(sp, t) : null;
+    if (!x || v == null) return "";
+    const e = x.X(x.e), l = x.X(v), tw = workingTarget(sp), tick = (p, c) => `<u class="${c}" style="left:${x.X(Number(p))}%"></u>`;
+    return `<div class="mini" title="From max loss to max gain. Ticks: app stop, entry, target."><i class="${l >= e ? "up" : "dn"}" style="left:${Math.min(e, l)}%;width:${Math.abs(l - e)}%"></i>`
+      + (sp.stop ? tick(sp.stop.price, "st") : "") + (tw && tw.price != null ? tick(tw.price, "tg") : "") + tick(x.e, "en") + `</div>`;
+  }
+  const spCard = (c, title, now, lines, notes) => `<section class="ocard ${c}"><div class="oh"><b>${title}</b><span class="now">${now}</span></div>
+      ${lines.filter(Boolean).map(x => `<div class="ln">${x}</div>`).join("")}${notes.filter(Boolean).map(x => `<div class="onote">${x}</div>`).join("")}</section>`;
+  const errs = p => `<span class="neg">${esc((p.errors || []).join("; "))}</span>`;
+
+  function stopCard(sp, t) {
+    const x = stopParts(sp);
+    if (!x) return "";
+    const {s, p} = x, span = spanOf(sp, t), sr = s && span ? span.r(Number(s.price)) : null;
+    const active = s && ["watching", "suspended", "paused"].includes(s.status) && ["OPEN", "CLOSING"].includes(sp.state);
+    const mode = !active ? "" : s.send
+      ? `<div class="sp-mode"><b>The app sends the close at ${f2(s.price)}</b>, only while it is running and connected. Nothing is held at Schwab: if the app or the PC is off, nothing protects this spread.</div>`.replace('class="sp-mode"', `class="sp-mode" title="On the hit it cancels the target and any working close, then sends ONE close of everything held at natural plus 2 steps, never past the max loss. Once, never retried."`)
+      : `<div class="sp-mode"><b>Alert only.</b> At ${f2(s.price)} the app warns you and sends nothing. Nothing is held at Schwab.</div>`;
+    return spCard("stop", "Stop", s ? `${f2(s.price)}${sr == null ? "" : ` · ${fmtR(sr)}`}` : "none", [
+      mode, x.open ? x.seg : "", x.open ? x.box + x.btn("go ", p && p.ok ? `${s ? "Move to" : "Watch at"} ${p.limit}${s && !!s.send !== W.ssend ? (W.ssend ? " (Send on)" : " (Send off)") : ""}` : s ? "Move stop" : "Watch stop") : "",
+      (x.open ? x.chk : "") + x.clear], [
+      s && (["fired", "sent"].includes(s.status) || (s.status === "watching" && !s.detail)) ? "" : x.now,      // the banner above says a hit
+      !x.open ? "" : !p ? "Pricing..." : !p.ok ? errs(p) : `${p.limit}: ${fmtR(-p.r)}, ${money(Number(p.gross))} before fees.`,
+      !x.open || (s && s.send && W.ssend && active) ? "" : W.ssend ? `<b class="neg">Send when hit:</b> cancels the target and any working close, then sends ONE close of everything held at natural plus 2 steps, never past the max loss. Once, never retried, only while the app runs.`
+        : s ? (s.send ? `<span class="amb">Send when hit is unticked: the button turns it off, alert only from then on.</span>` : "") : "Alert only: the app will not close it. Schwab holds no stop on spreads."]);
+  }
+  function targetCard(sp, t) {
+    const x = targetParts(sp);
+    if (!x) return "";
+    const {p, tw, b} = x, span = spanOf(sp, t), tr = tw && tw.price != null && span ? span.r(Number(tw.price)) : null;
+    return spCard("target", "Target", tw ? `${f2(tw.price)}${tr == null ? "" : ` · ${fmtR(tr)}`}` : sp.target_order_id ? `<small>${x.planned ? "on file, price not read" : "checking..."}</small>` : "none", [
+      x.seg, x.box + x.btn("go ", p && p.ok ? `${tw ? "Move to" : "Set at"} ${p.limit}` : tw ? "Move target" : "Set target")], [
+      tw ? `GTC, working at Schwab${tw.filled ? `, ${tw.filled} of ${tw.quantity} filled` : ""}.` : sp.target_order_id ? `<span class="amb">A target is on file for this spread: check it before setting another.</span>` : "Rests at Schwab, GTC.",
+      !p ? "Pricing..." : !p.ok ? errs(p) : `${p.limit}${p.pct != null ? ` is ${Math.round(p.pct * 100)}% of the max gain` : ""}${p.r != null ? `, ${fmtR(p.r)}` : ""}${b ? `: <b class="${cls(b.net)}">${money(b.net)}</b> after fees` : ""}${p.basis !== "fill" ? ` (entry ${esc(p.entry)}, ${esc(p.basis)})` : ""}`,
+      ...((p && p.ok && p.warnings) || []).map(w => `<span class="amb">${esc(w)}</span>`)]);
+  }
+  function closeCard(sp, st) {
+    const x = closeParts(sp);
+    if (!x) return "";
+    if (x.entry) return spCard("partial", "Entry", "<small>day limit</small>", [x.cancel], [x.text]);
+    const {p, work, wc, all, q, n} = x, bk = p && p.ok ? banked(sp, st, Number(p.limit), n) : null;
+    return spCard("partial", "Close", "<small>both legs, one order</small>", [
+      x.seg, x.boxes.trim(), x.btn("go "), x.cancel], [
+      sp.state === "CLOSING" ? `<span class="amb">Close working${wc && wc.price != null ? ` at ${f2(wc.price)}` : ""}, not filled yet.</span>` : "",
+      !p ? "Quoting..." : !p.ok ? errs(p) : sp.state === "OPEN" && q == null ? `<span class="neg">Close 1 to ${all} spreads (empty: all).</span>`
+        : `${tgtNote(work, n, all)}${n < all ? `${n} of ${all}: ` : ""}${bk ? `<b class="${cls(bk.net)}">${money(bk.net)}</b> after about ${money(bk.fees, false)} of fees.` : ""} ${W.entry === "natural" ? "Priced to fill at once, not guaranteed." : "Can wait unfilled."} Day limit.`]);
+  }
+  function expiryCard(sp, st, t) {
+    const k = strikesOf(sp), pt = parts(sp);
+    if (!k || t.max_gain == null || t.max_loss == null) return "";
+    const s0 = STRAT[`${k.call ? "CALL" : "PUT"}|${k.credit ? "CREDIT" : "DEBIT"}`], up = k.gain > k.loss, sym = esc(pt.root);
+    const line = (a, b) => `<span class="sp-ex"><span>${sym} ${a}</span>${b}</span>`;
+    const gain = line(`${fmtK(k.gain)} or ${up ? "higher" : "lower"}`, `<b class="pos">${money(t.max_gain)}</b>`), loss = line(`${fmtK(k.loss)} or ${up ? "lower" : "higher"}`, `<b class="neg">${money(-t.max_loss)}</b>`);
+    const be = line(`at ${f2(t.breakeven)}`, "<b>breakeven</b>");
+    return spCard("expiry", "At expiry", `<small>${esc(pt.date)}</small>`, up ? [gain, be, loss] : [loss, be, gain], [
+      `${s0 ? `${esc(s0.name)}, ${esc(s0.bias.toLowerCase())}. ` : ""}In between: part of the width. Before fees.`,
+      t.basis !== "fill" ? `<span class="amb">From the ticket's limit: ${sp.state === "PENDING" ? "not filled yet" : "the legs' average prices are not available"}.</span>` : ""]);
+  }
+  function oneBench(sp, st) {
+    const pt = parts(sp), pnl = pnlOf(sp, st), t = terms(sp, st), r = liveR(t, pnl), v = valueOf(sp, st), ps = legPos(sp, st), d = dte(sp);
+    const out = !!sp.outside, msg = MSGS[sp.spread_id], busy = BUSY.has(sp.spread_id), stuck = !out && CAN_RESOLVE.has(sp.state);
+    const shows = window.CHART_SHOWS, mine = SPREAD_SHOWN()?.symbol;
+    if (shows && mine && window.ONE_OTHER && window.CHART_OWN && !SAME_SYM(shows, mine)) {
+      const s = sp.stop, notes = [msg && msg.cls !== "ok" ? msg.text : "",
+        s && !["watching", "fired", "sent"].includes(s.status) ? `App stop ${f2(s.price)} is NOT being watched right now${s.detail ? ": " + s.detail : ""}.` : ""];
+      return ONE_OTHER(shows, {attr: `data-spsel="${esc(sp.spread_id)}"`, name: `${pt.root} ${pt.strikes}`, note: notes.filter(Boolean).join(" ")});
+    }
+    const cp = !out && W.sid === sp.spread_id && W.plan && W.plan.ok && W.plan.key === closeKey() ? W.plan : null;
+    const syms = new Set(sp.legs.map(l => l.symbol)), work = out ? (st.orders || []).filter(o => syms.has(o.symbol)) : [];
+    const legs = sp.legs.map((l, i) => { const p = ps[i], g = p && legPnl(p), k = /([CP])(\d{8})$/.exec(l.symbol.trim());
+      return `<span title="${esc(optName(l.symbol))}: average, mark now, P&amp;L">${l.side === "LONG" ? "+" : "-"}${p ? Math.abs(p.qty) : ""} ${k ? fmtK(+k[2] / 1000) + k[1] : esc(l.symbol)} ${p ? `<span class="mut">${px(p.avg_price)} to ${px(legMark(p))}</span> <b class="${cls(g)}">${g != null ? money(g) : "-"}</b>` : `<b class="amb">${sp.state === "PENDING" ? "not filled yet" : "not held"}</b>`}</span>`; }).join("");
+    const when = `${out || sp.adopted ? "opened outside, filled" : "sent"} ${esc(new Date(sp.created).toLocaleDateString("en-US", {month: "short", day: "numeric", timeZone: "America/New_York"}))} ${tET(sp.created)}`;
+    const tp = out ? null : targetParts(sp);
+    const ex = [stuck ? `<button type="button" class="btn spx" data-spw="resolve">Resolve: I checked thinkorswim</button>` : "",
+      !out && sp.adopted && sp.state === "OPEN" ? `<button type="button" class="btn ghost spx" data-spw="release" title="Sends no order: the two contracts become ordinary positions again"${busy ? " disabled" : ""}>Stop managing</button>` : "", tp ? tp.cancel : ""].join("");
+    const ban = out ? [work.length ? `<div class="warnline">${new Set(work.map(o => o.order_id)).size} working order(s) at Schwab touch these contracts: cancel them before managing the spread here.</div>` : "",
+        sp.ready ? "" : `<div class="warnline">Waiting for Schwab to list all the fills.</div>`].join("")
+      : stopBanner(sp) + (stuck && sp.detail ? `<div class="warnline"><b>${esc(sp.state.replaceAll("_", " "))}:</b> ${esc(sp.detail)}</div>` : "");
+    const manage = !out ? "" : spCard("partial", "Manage", "<small>sends no order</small>", [
+      `<button type="button" class="btn go spx" data-spout="adopt"${HEALTH === "live" && sp.ready && !work.length && !busy ? "" : " disabled"}>${busy ? "Checking..." : "Manage as spread"}</button><button type="button" class="btn" data-spout="split">Show the two legs</button>`],
+      ["Gives it Close (both legs, one order), a GTC target, the app stop and one journal entry. The two contracts are then locked: no action on one leg alone. If you close it in thinkorswim after that, it shows BROKEN here until you press Resolve."]);
+    const cards = (out ? [manage, expiryCard(sp, st, t)] : [stopCard(sp, t), targetCard(sp, t), closeCard(sp, st), expiryCard(sp, st, t)]).filter(Boolean);
+    return `<div class="one-head">
+        <span class="sym">${esc(pt.root)}</span><span class="tag ${sp.kind.endsWith("CREDIT") ? "short" : "long"}">${esc(kindTxt(sp).toUpperCase())} ${out ? sp.qty : qtyTxt(sp, st)}</span><span class="tag ${TAGS[sp.state] || ""}">${out ? "NOT MANAGED" : esc(sp.state.replaceAll("_", " "))}</span>
+        <div class="sub"><b>${esc(pt.date)} ${esc(pt.strikes)}</b>${d != null ? ` · ${d}d` : ""}<br>${when}</div>
+        <span class="sp"></span><span class="vv"><span class="v num ${cls(pnl)}" title="Open P&amp;L at the legs' marks (mid), before fees">${pnl == null ? "-" : money(pnl)}</span>
+        <span class="v num ${r == null ? "mut small" : cls(r)}" title="Live R: 1R is the max loss">${r == null ? "R not known" : fmtR(r)}</span></span>${ex ? `<span class="ex">${ex}</span>` : ""}</div>
+      <div class="w-l1 sp-l1">${legs}<span class="src">Entry ${f2(t.entry)}${t.basis === "fill" ? "" : " (limit)"} · mid ${v == null ? "-" : v.toFixed(2)}${cp ? ` · natural ${esc(cp.natural)}` : ""}</span></div>
+      ${ban ? `<div class="sp-ban">${ban}</div>` : ""}
+      <div class="cw-body" data-spid="${esc(sp.spread_id)}"><div class="one-ruler">${spRuler(sp, t, v, r)}</div>
+        <div class="one-dock${["", " one", " two", " three", ""][cards.length]}">${cards.join("")}</div>
+        <div class="one-res"><div class="result ${msg ? msg.cls : ""}">${msg ? `<b>Last result:</b> ${esc(msg.text)}` : stuck ? "" : esc(sp.detail || "")}</div></div></div>`;
+  }
+  const oneOr = (sp, st, other) => { if (isOne()) try { return oneBench(sp, st); } catch (e) { console.error("one screen spread", e); } return other(); };
 
   function workbench(sp, st) {
     const pt = parts(sp), pnl = pnlOf(sp, st), t = terms(sp, st), r = liveR(t, pnl), v = valueOf(sp, st);
@@ -734,7 +950,7 @@
   }
 
   function selectSpread(sid) {
-    SPSEL = sid;
+    SPSEL = sid; SP_AT = Date.now();
     SEL = null; SEL_CLEARED = true;          // the page's own selection steps aside
     if (W.sid !== sid) Object.assign(W, {sid, entry: "natural", limit: "", plan: null, tpct: "0.5", tprice: "", tplan: null, sr: "0.5", sprice: "", splan: null, ssend: false, cqty: ""});
     LAST_SEL = null;
@@ -813,6 +1029,8 @@
     if (e.target.matches?.("input:not([type=checkbox])")) setTimeout(() => lastState && render(lastState), 0);
   });
   $("workspace").addEventListener("click", async e => {
+    const back = e.target.closest(".one-other [data-spsel]");           // One screen, another symbol's chart: back to the spread
+    if (back) { selectSpread(back.dataset.spsel); return; }
     const m = e.target.closest("[data-spentry]");
     if (m && SPSEL) { W.entry = m.dataset.spentry; W.plan = null; render(lastState); closePlan(); return; }
     if (e.target.classList?.contains("sp-ssend")) { W.ssend = e.target.checked; render(lastState); return; }
@@ -883,7 +1101,7 @@
           const qty = b.dataset.qty ? Number(b.dataset.qty) : null;
           say("warn", `Sending the close${qty ? " of " + qty : ""} at ${shown} (preview first)...`);
           render(lastState);
-          const r = await post("/api/spread/close", {spread_id: sid, expected_limit: shown, reprice: sp.state === "CLOSING", qty});
+          const r = await post("/api/spread/close", {spread_id: sid, expected_limit: shown, reprice: b.dataset.move === "1", qty});
           say(r.ok ? (r.warning ? "warn" : "ok") : r.status === "UNKNOWN" ? "warn" : "bad",
               r.ok ? `Close sent: order ${r.order_id}, ${r.qty}${r.of && r.qty < r.of ? " of " + r.of : ""} at ${r.limit}.`
                      + (r.target && r.target.ok ? ` Target back on the other ${r.target.qty} at ${r.target.limit}.` : "")
@@ -1009,6 +1227,7 @@
   let HID = new Set(), SEEN = new Set();        // the last render's hidden legs and positions
   const pageRender = render;
   render = function (st) {
+    if (renderHeld()) return;
     const own = st.spreads || [], mine = new Set(own.flatMap(x => x.legs.map(l => l.symbol)));
     const outs = outsideOf(st).filter(x => !x.legs.some(l => mine.has(l.symbol)));
     const spreads = [...own, ...outs.filter(x => !splitOf(x))], split = outs.filter(splitOf);
@@ -1024,7 +1243,7 @@
       const hit = SEL && spreads.find(x => x.outside && x.legs.some(l => l.symbol === SEL));
       if (hit) { SPSEL = hit.spread_id; SEL = null; SEL_CLEARED = true; LAST_SEL = null; }
       const key = p => p.symbol + p.opened, n = newestPosition((st.positions || []).filter(p => !legs.has(p.symbol)));
-      if (n && (hit || ([...legs].some(s => !HID.has(s)) && SEEN.has(key(n))))) NEWEST_SEEN = key(n);
+      if (n && (hit || ([...legs].some(s => !HID.has(s)) && SEEN.has(key(n))))) { NEWEST_SEEN = key(n); if (n.opened > NEWEST_AT) NEWEST_AT = n.opened; }
       HID = legs; SEEN = new Set((st.positions || []).map(key));
     }
     if (SPSEL && SEL && SEL !== LAST_SEL) SPSEL = null;   // a click, a key or Carried picked a position
@@ -1044,19 +1263,23 @@
       }
       if (split.length) $("daylist").insertAdjacentHTML("beforeend", split.map(joinRow).join(""));
       const sp = spreads.find(x => x.spread_id === SPSEL);
+      if (sp) SHOWN_NOW = "spread|" + sp.spread_id;
       const typing = document.activeElement?.closest?.("#workspace input:not([type=checkbox])");
-      if (sp && sp.outside) { if (!window.HOLD_WORKSPACE) $("workspace").innerHTML = outsideBench(sp, st); }
-      else if (sp && !typing && !window.HOLD_WORKSPACE) {         // held while a Cockpit ladder line is dragged
-        const h = workbench(sp, st);
-        $("workspace").innerHTML = window.COCKPIT_SPREAD ? window.COCKPIT_SPREAD(sp, st, h, BENCH) : h;
+      if (sp && sp.outside) { if (!window.HOLD_WORKSPACE) $("workspace").innerHTML = oneOr(sp, st, () => outsideBench(sp, st)); }
+      else if (sp && !window.HOLD_WORKSPACE) {         // held while a Cockpit ladder line is dragged
+        const h = oneOr(sp, st, () => { const w = workbench(sp, st); return window.COCKPIT_SPREAD ? window.COCKPIT_SPREAD(sp, st, w, BENCH) : w; });
+        // While a price box has the cursor, everything around it is redrawn and the box stays.
+        drawAround($("workspace"), h, typing ? document.activeElement : null);
       }
+      // The spread is gone while one of its boxes had the cursor: its workbench must not stay on screen.
+      else if (!sp && typing && $("workspace").querySelector("[data-spid]")) $("workspace").innerHTML = renderWorkspace(selected({...st, positions: (st.positions || []).filter(p => !legs.has(p.symbol))}), st);
       if (S.on) renderPlan();
       announceStops(spreads);
     } catch (e) { console.error("spreads", e); }
   };
   // Spread buttons follow the page's health rule: nothing acts on stale or disconnected data.
   setInterval(() => { if (HEALTH !== "live") document.querySelectorAll("button.spx").forEach(b => { b.disabled = true; }); }, 1000);
-  setInterval(() => { if (S.on && !document.hidden && S.chain && !S.chain.error && Date.now() - S.chainAt > 10000) loadChain(true); }, 10000);   // about 6 chain requests a minute
+  setInterval(() => { if (S.on && !document.hidden && S.chain && !S.chain.error && Date.now() - S.chainAt > (spN() === "all" ? 15000 : 10000)) loadChain(true); }, 5000);   // about 6 chain requests a minute
   renderHow(); renderSize();
   if (typeof lastState !== "undefined" && lastState) render(lastState);
 })();

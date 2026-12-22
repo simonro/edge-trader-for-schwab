@@ -5,7 +5,9 @@
 // dragged when the page asks for it (hooks.moveDrop): the cell then only holds the proposed price and
 // hands it to the page. Sending is the page's own button, never this file.
 window.EdgeChart = (() => {
-  const UP = "#3fb68b", DOWN = "#e5534b", UP_PALE = "rgba(63,182,139,.45)", DOWN_PALE = "rgba(229,83,75,.45)";
+  // The chart's colors. A page can hand over its own (hooks.colors, read again by paint()).
+  const BASE = {up: "63,182,139", down: "229,83,75", entry: "#4c8dff", text: "#7f8a97", line: "#2e3a48", grid: "rgba(46,58,72,.35)", shade: "rgba(127,138,151,.10)"};
+  const rgb = (c, a) => a == null ? "#" + c.split(",").map(x => (+x).toString(16).padStart(2, "0")).join("") : `rgba(${c},${a})`;
   const TFS = ["1m", "2m", "3m", "5m", "10m", "15m", "30m", "1h", "D", "W"];
   const DAILY = new Set(["D", "W"]);
   const COLORS = ["#d6a52b", "#4c8dff", "#c678dd", "#56b6c2", "#e06c75", "#98c379", "#e5c07b", "#abb2bf"];
@@ -208,20 +210,48 @@ window.EdgeChart = (() => {
     studyBtn.addEventListener("click", () => { menu.hidden = !menu.hidden; if (!menu.hidden) drawMenu(); });
 
     // ---- the chart ------------------------------------------------------------------------------
+    C.pal = (hooks.colors && hooks.colors()) || BASE;
+    const candleColors = () => { const u = rgb(C.pal.up), d = rgb(C.pal.down);
+      return {upColor: u, downColor: d, borderUpColor: u, borderDownColor: d, wickUpColor: u, wickDownColor: d}; };
+    // The page changed its colors: the same chart, drawn again in them.
+    function paint() {
+      const pal = (hooks.colors && hooks.colors()) || BASE;
+      if (pal === C.pal || C.drag) return;
+      C.pal = pal;
+      if (!C.ready) return;
+      C.chart.applyOptions({layout: {textColor: pal.text, panes: {separatorColor: pal.line}}, grid: {vertLines: {color: pal.grid}, horzLines: {color: pal.grid}},
+        rightPriceScale: {borderColor: pal.line}, timeScale: {borderColor: pal.line}});
+      C.shade.applyOptions({color: pal.shade});
+      C.candle.applyOptions({...candleColors(), priceLineColor: pal.entry});
+      C.orderKey = null;
+      draw();
+      if (C.pos) setOrderLines(C.pos);
+    }
     function make() {
       const L = window.LightweightCharts;
       C.chart = L.createChart(plot, {autoSize: true,
-        layout: {background: {color: "transparent"}, textColor: "#7f8a97", fontSize: 11, attributionLogo: true,
-                 panes: {separatorColor: "#2e3a48", separatorHoverColor: "rgba(76,141,255,.3)", enableResize: true}},
-        grid: {vertLines: {color: "rgba(46,58,72,.35)"}, horzLines: {color: "rgba(46,58,72,.35)"}},
-        rightPriceScale: {borderColor: "#2e3a48"}, timeScale: {borderColor: "#2e3a48", timeVisible: true, secondsVisible: false, rightOffset: 4},
+        layout: {background: {color: "transparent"}, textColor: C.pal.text, fontSize: 11, attributionLogo: true,
+                 panes: {separatorColor: C.pal.line, separatorHoverColor: "rgba(76,141,255,.3)", enableResize: true}},
+        grid: {vertLines: {color: C.pal.grid}, horzLines: {color: C.pal.grid}},
+        rightPriceScale: {borderColor: C.pal.line}, timeScale: {borderColor: C.pal.line, timeVisible: true, secondsVisible: false, rightOffset: 4},
         crosshair: {mode: 0}, handleScale: true, handleScroll: true});
       // Premarket and after-hours shading: a faint column behind those candles, on a scale of its own.
       C.shade = C.chart.addSeries(L.HistogramSeries, {priceScaleId: "shade", priceLineVisible: false, lastValueVisible: false,
-        color: "rgba(127,138,151,.10)", priceFormat: {type: "volume"}});
+        color: C.pal.shade, priceFormat: {type: "volume"}});
       C.chart.priceScale("shade").applyOptions({scaleMargins: {top: 0, bottom: 0}, visible: false});
-      C.candle = C.chart.addSeries(L.CandlestickSeries, {upColor: UP, downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN,
-        wickUpColor: UP, wickDownColor: DOWN, priceLineColor: "#4c8dff"});
+      C.candle = C.chart.addSeries(L.CandlestickSeries, {...candleColors(), priceLineColor: C.pal.entry,
+        // When the page asks (One screen), the price scale also makes room for the entry, stop and targets, unless
+        // that would press the candles into less than a quarter of the height.
+        autoscaleInfoProvider: original => {
+          const res = original(), r = res && res.priceRange;
+          if (!r || !hooks.fitLines || !hooks.fitLines(C) || !C.orders) return res;
+          const lines = C.orders.map(o => o.price).concat([...(C.marks || new Map()).values()].filter(m => m.fit).map(m => m.price));
+          const span = Math.max(r.maxValue - r.minValue, r.maxValue * 0.001);
+          let lo = r.minValue, hi = r.maxValue;
+          for (const v of lines.sort((a, b) => Math.abs(a - (lo + hi) / 2) - Math.abs(b - (lo + hi) / 2)))
+            if (Math.max(hi, v) - Math.min(lo, v) <= span * 4) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+          return {...res, priceRange: {minValue: lo, maxValue: hi}};
+        }});
       C.ready = true;
       setVolume();
     }
@@ -236,10 +266,10 @@ window.EdgeChart = (() => {
     }
     const T = t => (C.daily ? t : t + etOffset(t));
     const cbar = c => {
-      const up = c.c >= c.o, k = c.approx ? (up ? UP_PALE : DOWN_PALE) : (up ? UP : DOWN);
+      const up = c.c >= c.o, k = rgb(up ? C.pal.up : C.pal.down, c.approx ? 0.45 : null);
       return {time: T(c.t), open: c.o, high: c.h, low: c.l, close: c.c, color: k, borderColor: k, wickColor: k};
     };
-    const vbar = c => ({time: T(c.t), value: c.v, color: c.c >= c.o ? "rgba(63,182,139,.35)" : "rgba(229,83,75,.35)"});
+    const vbar = c => ({time: T(c.t), value: c.v, color: rgb(c.c >= c.o ? C.pal.up : C.pal.down, 0.35)});
     const sbar = c => (c.x ? {time: T(c.t), value: 1} : {time: T(c.t)});
     // The library joins a line across candles without a value (yesterday's VWAP to today's). So a
     // candle without a value gets an invisible point: the first half of a gap carries the value before
@@ -368,21 +398,24 @@ window.EdgeChart = (() => {
       const can = !!(hooks.moveDrop && p && p.opened && !p.trail && (!hooks.canMove || hooks.canMove(C, p)));
       const tg = p ? (p.targets_all || []) : [];
       const want = !p ? [] : [
-        {kind: "entry", title: "Entry", price: p.r ? p.r.entry : p.avg_price, color: "#4c8dff", drag: false},
-        {kind: "stop", title: "Stop", price: p.stop_price, color: DOWN, drag: can},
-        ...tg.map((t, i) => ({kind: "target", title: `Target${tg.length > 1 ? " " + (i + 1) : ""}`, price: t.price, color: UP,
-                              drag: can && tg.length === 1}))].filter(x => x.price != null && isFinite(x.price));
+        {kind: "entry", title: "Entry", price: p.r ? p.r.entry : p.avg_price, color: C.pal.entry, drag: false},
+        {kind: "stop", title: "Stop", price: p.stop_price, color: rgb(C.pal.down), drag: can},
+        ...tg.map((t, i) => ({kind: "target", title: `Target${tg.length > 1 ? " " + (i + 1) : ""}`, price: t.price, color: rgb(C.pal.up),
+                              drag: can && tg.length === 1, qty: t.qty}))].filter(x => x.price != null && isFinite(x.price));
+      // What the line is worth ("-$219.60 -1.00R"), when the page wants it on the chart.
+      if (hooks.lineNote) for (const o of want) { const n = hooks.lineNote(p, o); if (n) o.note = n; }
       C.pos = p || null;
       const key = JSON.stringify(want);
       if (!C.ready || key === C.orderKey) return;
       for (const o of C.orders) C.candle.removePriceLine(o.line);
       C.orders = want.map(o => ({...o, price: Number(o.price), line: C.candle.createPriceLine({price: Number(o.price), color: o.color,
-        lineWidth: o.drag ? 2 : 1, lineStyle: 2, axisLabelVisible: true, title: o.drag ? `${o.title} (drag)` : o.title})}));
+        lineWidth: o.drag ? 2 : 1, lineStyle: 2, axisLabelVisible: true, title: (o.drag ? `${o.title} (drag)` : o.title) + (o.note ? `  ${o.note}` : "")})}));
       C.orderKey = key;
     }
     // Prices the page marks on this chart (the Pad's stop box, the ticket's, a price on its way there).
     // Lines only. setMark(id, null) removes one; setMark(null) removes all.
-    function setMark(id, price, title, color) {
+    // fit: the price scale makes room for it, like for the entry, stop and targets.
+    function setMark(id, price, title, color, fit) {
       if (!C.marks) C.marks = new Map();
       if (id == null) { for (const k of [...C.marks.keys()]) setMark(k, null); return; }
       const key = price == null ? "" : `${price}|${title}|${color}`;
@@ -390,7 +423,27 @@ window.EdgeChart = (() => {
       if ((old ? old.key : "") === key) return;
       if (old) { if (C.candle) { try { C.candle.removePriceLine(old.line); } catch (e) {} } C.marks.delete(id); }
       if (price == null || !C.ready) return;
-      C.marks.set(id, {key, line: C.candle.createPriceLine({price, color: color || "#d6a52b", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title})});
+      C.marks.set(id, {key, price, fit: !!fit, line: C.candle.createPriceLine({price, color: color || "#d6a52b", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title})});
+    }
+    // Faint bands between two prices ({a, b, color}), behind the candles. A picture only.
+    function setBands(list) {
+      if (!C.ready) return;
+      const key = JSON.stringify(list);
+      if (key === (C.bandKey || "[]")) return;
+      C.bandKey = key; C.bands = list;
+      if (!C.bandView) {
+        const view = {zOrder: () => "bottom", renderer: () => ({draw: target => target.useBitmapCoordinateSpace(s => {
+          for (const b of C.bands) {
+            const y1 = C.candle.priceToCoordinate(b.a), y2 = C.candle.priceToCoordinate(b.b);
+            if (y1 == null || y2 == null) continue;
+            s.context.fillStyle = b.color;
+            s.context.fillRect(0, Math.min(y1, y2) * s.verticalPixelRatio, s.bitmapSize.width, Math.abs(y1 - y2) * s.verticalPixelRatio);
+          }
+        })})};
+        C.bandView = {attached: o => { C.bandRedraw = o.requestUpdate; }, updateAllViews: () => {}, paneViews: () => [view]};
+        C.candle.attachPrimitive(C.bandView);
+      }
+      if (C.bandRedraw) C.bandRedraw();
     }
     // ---- a proposed stop or target move (the page sends it, or not) --------------------------------
     function dropMove(tell = true) {
@@ -429,7 +482,7 @@ window.EdgeChart = (() => {
         dropMove();
         m = C.move = {kind: o.kind, from: o.price, price: o.price, sym: C.symbol,      // the symbol it was dragged on, kept
                       ident: {side: p.side, opened: p.opened, qty: Math.abs(p.qty)},
-                      line: C.candle.createPriceLine({price: o.price, color: o.kind === "stop" ? DOWN : UP, lineWidth: 2, lineStyle: 0,
+                      line: C.candle.createPriceLine({price: o.price, color: rgb(o.kind === "stop" ? C.pal.down : C.pal.up), lineWidth: 2, lineStyle: 0,
                                                       axisLabelVisible: true, title: o.kind === "stop" ? "new stop" : "new target"})};
       }
       m.dragging = true; m.pointer = e.pointerId;
@@ -619,7 +672,7 @@ window.EdgeChart = (() => {
       if (stale) bad.push("NOT UPDATING: no answer from Edge Trader");
       if (a.invalid) bad.push(`Schwab does not know ${C.symbol}`);
       if (a.error) bad.push(a.error);
-      if (!a.seeded) bad.push(daily ? "waiting for Schwab's daily candles" : "waiting for Schwab's candles: only what this app saw so far");
+      if (!a.seeded) bad.push(daily ? "waiting for Schwab's daily candles" : "loading Schwab's candles: only what this app saw so far");
       if (q && q.delayed) bad.push("DELAYED quote: no live candle");
       else if (q && q.stale) bad.push("the quote is stale");
       else if (!q && !daily) bad.push("no quote yet");
@@ -637,7 +690,7 @@ window.EdgeChart = (() => {
       root.remove();
     }
 
-    Object.assign(C, {root, body, setSpec, request, apply, headline, destroy, mchip, dropMove, flash, setMark,
+    Object.assign(C, {root, body, setSpec, request, apply, headline, destroy, mchip, dropMove, flash, setMark, setBands, paint,
       setFollow(sym) { C.follow = sym || null; resolve(); },
       layout() { return {symbol: C.spec.symbol, tf: C.spec.tf, studies: C.spec.studies, volume: C.spec.volume}; }});
     fresh();

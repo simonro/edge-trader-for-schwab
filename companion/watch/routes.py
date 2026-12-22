@@ -99,6 +99,7 @@ def register(app, poller, guard, private: bool = False, demo: bool = False) -> l
     else:
         poller.watch = watch.on_poll
         poller.watch_history = (watch.history_want, watch.history_done)
+        poller.watch_history_first = watch.bars.first_read_waiting
         watch.start()
         app.state.on_stop = [*getattr(app.state, "on_stop", []), watch.stop]
     last_test = {"at": 0.0}

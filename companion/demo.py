@@ -196,8 +196,11 @@ def demo_expirations(underlying: str) -> list[dict]:
     return out
 
 
-def demo_chain(underlying: str, expiration: str, put_call: str, strikes: int = 16) -> dict:
+def demo_chain(underlying: str, expiration: str, put_call: str, strikes=16) -> dict:
     from datetime import date
+    from .trading import chain_strikes
+    strikes = chain_strikes(strikes)
+    strikes = 60 if strikes == "all" else strikes
     und = (underlying or "").upper().strip()
     spot = _DEMO_LAST.get(und)
     if spot is None:
