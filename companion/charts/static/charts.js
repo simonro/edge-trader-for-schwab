@@ -350,7 +350,7 @@
     fitLines: () => MAIN && !!window.ONE_ON && ONE_ON(),
     // One screen view (cockpit.js): the stop and target lines carry their dollars and R, the ladder is not there.
     lineNote: (p, o) => {
-      if (!MAIN || !window.ONE_ON || !ONE_ON() || o.kind === "entry") return "";
+      if (!MAIN || !window.ONE_ON || !ONE_ON() || o.kind === "entry" || o.kind === "maxloss") return "";
       const entry = p.r ? p.r.entry : p.avg_price, d = p.side === "LONG" ? 1 : -1;
       if (entry == null) return "";
       const n = (o.kind === "stop" ? p.stop_qty : o.qty) || Math.abs(p.qty), move = (Number(o.price) - entry) * d;

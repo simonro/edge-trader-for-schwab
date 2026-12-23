@@ -89,6 +89,8 @@
   function attnItems(st) {
     const out = [], calm = [];
     const unres = new Set(st.trading?.unresolved || []);
+    if (st.trading?.max_trade_loss_error)
+      out.push({lvl: "bad", html: esc(st.trading.max_trade_loss_error)});
     // An unclear close, partial or add blocks its symbol whether or not the position is still there.
     const hid = st.trading?.unresolved_hidden || 0;
     if (hid) out.push({lvl: "bad", html: `<b>${hid}</b> unclear close, partial or add on a hidden position: check thinkorswim`});
@@ -96,6 +98,14 @@
       const p = (st.positions || []).find(x => x.symbol === sym);
       out.push({lvl: "bad", sel: p ? esc(sym) : null, html: `<b>${esc(p ? (p.asset_type === "OPTION" ? p.display : sym) : sym)}</b> unclear close, partial or add: check thinkorswim, then Resolve`,
                 btn: `<button type="button" class="btn sm" data-resolve-close="${esc(sym)}">Resolve</button>`});
+    }
+    const hidMl = st.trading?.max_loss_checks_hidden || 0;
+    if (hidMl) out.push({lvl: "bad", html: `<b>${hidMl}</b> max loss close${hidMl === 1 ? "" : "s"} needing check on a hidden position: check thinkorswim`});
+    for (const c of st.trading?.max_loss_checks || []) {
+      const held = (st.positions || []).some(p => p.symbol === c.symbol);
+      out.push({lvl: "bad", sel: held ? esc(c.symbol) : null,
+                html: `<b>${esc(c.symbol)}</b> ${esc(c.detail || "max loss close needs check")}`,
+                btn: `<button type="button" class="btn sm" data-dismiss-maxloss="${esc(c.key)}">Dismiss</button>`});
     }
     // A partly filled bracket: its stop and targets wait at Schwab until the entry fills completely.
     const stuck = new Set();
@@ -106,6 +116,15 @@
     }
     for (const p of st.positions || []) {
       const name = p.asset_type === "OPTION" ? p.display : p.symbol, sel = esc(p.symbol);
+      const ml = p.max_loss;
+      let skipNoStop = false;
+      if (ml && (ml.state === "FAILED" || ml.state === "SKIPPED")) {
+        out.push({lvl: "bad", sel, html: `<b>${esc(name)}</b> ${esc(ml.detail || "max loss close did not finish")}`,
+                  btn: `<button type="button" class="btn sm" data-dismiss-maxloss="${esc(ml.key || "")}">Dismiss</button>`});
+        skipNoStop = true;
+      } else if (ml && ml.state === "SENDING") {
+        out.push({lvl: "warn", sel, html: `<b>${esc(name)}</b> closing on max loss...`});
+      }
       if (stuck.has(p.symbol) && noStop(p)) continue;   // said by the line above, with its fix
       const n = `${qty(Math.abs(p.qty))} ${p.asset_type === "OPTION" ? "ct" : "sh"}`;
       // A Keep working limit whose stop did not come back (or MAY have): say why, once, instead of the plain line.
@@ -114,6 +133,7 @@
         out.push({lvl: "bad", sel, html: `<b>${esc(name)}</b> ${esc(rr.detail || "stop not put back after the Keep working limit")}`});
         if (noStop(p)) continue;
       }
+      if (skipNoStop && noStop(p)) continue;
       if (noStop(p)) {
         if (isHidden(p)) continue;                       // hidden on purpose and carried: no "no stop" line (index.html)
         if (byChoice(p)) calm.push({sel, html: `${esc(name)} ${n} · no stop by choice`,
@@ -519,13 +539,14 @@
     if (LD && LD.sym !== sym) LD = null;
     const tgtNote = nT > 1 ? `${nT} targets · replaces all` : p.target_price != null ? `${px(p.target_price)}${r ? ` · ${((p.target_price - r.entry) * (p.side === "LONG" ? 1 : -1) / r.rps).toFixed(2)}R` : ""}` : "none";
     const prot = byChoice(p) ? `<span class="tag">NO STOP BY CHOICE</span>` : protTag(p);
+    const mlL = mlLabel(p.max_loss), mlSub = mlL ? ` · ${esc(mlL.text)}` : "";
     return `<div class="lock">${esc(p.display)} ${p.side} ${qty(p.qty)}<small></small>
       <button type="button" class="btn sm ghost popbtn only-main" data-open="manage" title="Pop out: manage this trade in a small always-on-top window">⧉</button></div>
     <div class="cw">
       <div class="cw-head">
         <div class="id"><span class="sym">${esc(p.display)}</span>
           <span class="tags"><span class="tag ${p.side.toLowerCase()}">${p.side} ${qty(p.qty)}</span>${prot}${p.held !== "INTRADAY" ? `<span class="tag">${p.held}</span>` : ""}${p.ledger === "MISMATCH" ? `<span class="tag est" title="Fill history does not match Schwab's quantity yet">ledger?</span>` : ""}</span>
-          <div class="sub">${r ? "companion ticket" : "opened outside the ticket"}${p.opened ? ` · opened ${tET(p.opened)}` : ""} · entry ${px(r ? r.entry : p.avg_price)} · 1R ${r ? `${px(r.rps)} · ${money(r.rps * Math.abs(p.qty) * (p.multiplier || 1), false)}` : "not set"} · at stop ${p.pnl_at_stop == null ? "unknown" : money(p.pnl_at_stop)}</div></div>
+          <div class="sub">${r ? "companion ticket" : "opened outside the ticket"}${p.opened ? ` · opened ${tET(p.opened)}` : ""} · entry ${px(r ? r.entry : p.avg_price)} · 1R ${r ? `${px(r.rps)} · ${money(r.rps * Math.abs(p.qty) * (p.multiplier || 1), false)}` : "not set"} · at stop ${p.pnl_at_stop == null ? "unknown" : money(p.pnl_at_stop)}${mlSub}</div></div>
         <div class="hero"><div class="h"><span class="k">Open P&amp;L</span><span class="v num ${cls(p.open_pnl)}">${money(p.open_pnl)}${pctS(p.open_pnl_pct)}</span></div>
           <div class="h"><span class="k">Live R</span><span class="v num ${r ? cls(r.live_r) : "mut small"}">${r ? fmtR(r.live_r) : "not set"}</span></div>${partsHtml(p, r)}</div>
         <div class="exits">${actionBtn(`sc:${sym}`, `Cancel orders (${nOrders})`, "symcancel", {symbol: sym}, "", nOrders === 0, "danger")}
@@ -561,13 +582,14 @@
     const trailBtn = t => `<button type="button" class="btn act${TRAIL_OPEN[sym] ? " on" : ""}" data-trailopen="${S}">${t} ${TRAIL_OPEN[sym] ? "▴" : "▾"}</button>`;
     const move = box("", "price", MS_INPUT[sym], "decimal") + actionBtn(`ms:${sym}`, p.stop_price == null && !tr ? "Set stop" : "Move stop", "move", {symbol: sym}, "", false, "act go");
     const cover = `${qty(p.stop_qty || 0)}/${qty(p.qty)}`, panel = TRAIL_OPEN[sym] ? trailPanel(p, sym, noR) : "";
+    const mlL = mlLabel(p.max_loss, true), mlNote = mlL ? `<span class="${mlL.cls}" title="${esc(p.max_loss.detail || "")}">${esc(mlL.text)}</span>` : "";
     let stop;
     if (tr) {
       const dist = tr.link === "PERCENT" ? `${tr.offset}%` : `$${Number(tr.offset).toFixed(2)}`;
       stop = card("stop", "Stop", `${tr.level != null ? `${tr.estimated ? "~" : ""}${px(tr.level)}` : "?"} <small>${cover}</small>`, [
         `<span class="tbadge">TRAILING ${esc(dist)} · ${esc((tr.basis || "mark").toLowerCase())}</span>${trailBtn("Change")}`,
         (tr.level != null ? actionBtn(`frz:${sym}`, `Freeze at ${px(tr.level)}`, "move", {symbol: sym, stop: tr.level}, "", false, "act") : "") + be, move, last],
-        [note(tr.estimated ? `Level estimated from best ${px(tr.best)}` : "")]) ;
+        [note(tr.estimated ? `Level estimated from best ${px(tr.best)}` : ""), mlNote]) ;
     } else {
       const one = trailStartInfo(p, {unit: "R", value: 1, basis: "MARK"}), half = trailStartInfo(p, {unit: "R", value: 0.5, basis: "MARK"});
       const loose = [one?.looser ? `1R at ${px(one.start)}` : "", half?.looser ? `0.5R at ${px(half.start)}` : ""].filter(Boolean);
@@ -577,6 +599,7 @@
           + actionBtn(`trl05:${sym}`, "0.5R", "trail", {symbol: sym, unit: "R", value: 0.5, basis: "MARK"}, "", noR, "act") + trailBtn("More"), move, last],
         [!ab ? "" : note(ab.state === "PENDING" ? `Auto B/E at ${px(ab.trigger)}` : ab.state === "SENDING" ? "Auto B/E sending" : ab.state === "DONE" ? "Auto B/E done" : `Auto B/E ${esc(ab.state.toLowerCase())}, see log`, ab.state === "PENDING" || ab.state === "FAILED"),
          !rr ? "" : note(rr.state === "PENDING" ? `Stop ${esc(rr.stop)}${rr.target ? ` + target ${esc(rr.target)}` : ""} comes back when the limit fills` : rr.state === "SENDING" ? "Putting the stop back" : "", true),
+         mlNote,
          loose.length && !TRAIL_OPEN[sym] ? note(`Looser than your stop: trail ${loose.join(", ")}`, true) : "",
          noR ? note("Trail in R needs a companion entry: use More with $ or %.") : ""]);
     }

@@ -155,8 +155,13 @@ def private_view(snap: dict) -> dict:
         tr = snap["trading"]
         shown = {p["symbol"] for p in out["positions"]}
         unres = tr.get("unresolved") or []
+        checks = tr.get("max_loss_checks") or []
+        done = tr.get("max_loss_done") or []
         out["trading"] = {**tr, "unresolved": [s for s in unres if s in shown],
-                          "unresolved_hidden": sum(1 for s in unres if s not in shown)}
+                          "unresolved_hidden": sum(1 for s in unres if s not in shown),
+                          "max_loss_checks": [c for c in checks if c.get("symbol") in shown],
+                          "max_loss_checks_hidden": sum(1 for c in checks if c.get("symbol") not in shown),
+                          "max_loss_done": [c for c in done if c.get("symbol") not in hidden]}
     if "spreads" in snap:      # a carried spread is hidden with its legs (strikes, size, stop would show)
         out["spreads"] = [s for s in snap.get("spreads") or []
                           if not any((l.get("symbol") or "") in hidden for l in s.get("legs") or [])]
@@ -178,7 +183,7 @@ def _exits_tif(pend: list[PendingOrder], symbol: str, side: str) -> str | None:
     return (kinds.pop() if len(kinds) == 1 else "MIXED") if kinds else None
 
 
-def _held(p: dict, side: str, qty: float) -> str:
+def position_held(p: dict, side: str, qty: float) -> str:
     prev = _f(p.get("previousSessionLongQuantity") if side == "LONG" else p.get("previousSessionShortQuantity"))
     if prev < 1e-9:
         return "INTRADAY"
@@ -188,7 +193,8 @@ def _held(p: dict, side: str, qty: float) -> str:
 
 
 def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: Book,
-                   orders_fresh: bool, book_now: Book | None = None) -> list[dict]:
+                   orders_fresh: bool, book_now: Book | None = None,
+                   pending_syms: set[str] | None = None) -> list[dict]:
     rows = []
     book_now = book_now or book
     open_now = {t.symbol: t for t in book_now.open_trades()}
@@ -241,7 +247,7 @@ def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: 
             "avg_price": avg, "last": last, "quote": m, "multiplier": mult,
             "market_value": _f(p.get("marketValue")), "open_pnl": open_pnl,
             "open_pnl_pct": pct_of(open_pnl, avg, size, mult),
-            "day_pnl": _f(p.get("currentDayProfitLoss")), "held": _held(p, side, qty),
+            "day_pnl": _f(p.get("currentDayProfitLoss")), "held": position_held(p, side, qty),
             "stop_price": ((min if side == "LONG" else max)(stop_prices) if stop_prices else None),
             "stop_best": ((max if side == "LONG" else min)(stop_prices) if stop_prices else None),
             "target_price": ((max if side == "LONG" else min)(o.price for o in targets) if targets else None),
@@ -253,6 +259,7 @@ def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: 
                                   key=lambda t: t["price"], reverse=(side == "SHORT")),
             # Our fill ledger vs Schwab's quantity: a mismatch means fills are missing or late.
             "ledger": "MATCH" if abs(ledger_qty - qty) < 1e-9 else "MISMATCH",
+            "fills_pending": bool(pending_syms and sym in pending_syms),
             # When the current flat-to-flat position started (first fill), for R ownership.
             "opened": open_trade.opened.isoformat() if open_trade and open_trade.opened else None,
             # Partial exits of the current round trip so far: net $ (None when a basis is unknown).
@@ -382,7 +389,10 @@ def build_state(*, account: dict | None, orders: list[dict], txns: list[dict], q
 
     all_fills = fills_with_orders(fills, orders)
     book_now = book if all_fills is fills else build_book(all_fills, opening_inventory(all_fills, prev_session, eq_today))
-    positions = _position_rows(acct, pend, quotes, book, orders_fresh, book_now) if acct else []
+    pending_syms = ({f.symbol for f in all_fills
+                     if f.id.startswith("order-") and f.asset_type == "EQUITY" and f.day == eq_today}
+                    if all_fills is not fills else set())
+    positions = _position_rows(acct, pend, quotes, book, orders_fresh, book_now, pending_syms) if acct else []
     closed_today = sorted(book.closed_on(eq_today, {"EQUITY", "OPTION"})
                           + book.closed_on(fut_today, {"FUTURE"}),
                           key=lambda t: t.closed, reverse=True)
