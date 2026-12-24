@@ -7,7 +7,7 @@ from tests.test_trading import Broker, JsonResp, Resp, _leaf, _mu_oco, _mu_quote
 
 
 def _last(trader):
-    return max(trader.store.actions_since("2000-01-01"), key=lambda a: a["created"])
+    return trader.store.actions_since("2000-01-01")[-1]      # rows of one millisecond keep the order written
 
 
 def _target_now(c):

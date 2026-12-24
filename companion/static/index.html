@@ -1690,6 +1690,13 @@ function onGrid(price, ticks, up) {      // up: round toward a buy's fill; down 
 }
 const optTicks = o => !o ? "OPT_NICKEL" : /^(SPY|QQQ|IWM)\s/.test(o.symbol || "") ? "OPT_PENNY_ALL" : o.penny ? "OPT_PENNY" : "OPT_NICKEL";
 const ENTRY_TXT = {mid: "limit at mid", bid: "limit at bid", ask: "limit at ask", bidplus: "limit at Bid+", askminus: "limit at Ask-", market: "market", limit: "limit"};
+// A mid between two valid prices goes toward a fill (a buy up, a sell down), while Schwab's Mark in the strike list is
+// rounded up: say so, or the two look a penny apart for no reason (a user's TSLA 430C, 2026-12-24: 2.70 x 2.83).
+function midTxt(p) {
+  if (p.entry !== "mid" || !(Number(p.bid) > 0) || !(Number(p.ask) > 0) || !(Number(p.limit) > 0)) return "";
+  const mid = Math.round((Number(p.bid) + Number(p.ask)) * 5000) / 10000, d = Number(p.limit) - mid;
+  return Math.abs(d) < 0.00005 ? "" : ` (${px(mid)} rounded ${d > 0 ? "up" : "down"})`;
+}
 // Every POST gives up after 25 s, so a button never hangs on "Working..." if the server is gone.
 const post = (url, body, ms = 25000) => {
   const ctl = new AbortController();
@@ -1884,7 +1891,7 @@ function renderExps() {
   if (!T.und) { el.innerHTML = `<span class="mut" style="font-size:12px">Type the underlying.</span>`; return; }
   if (T.exps.error) { el.innerHTML = `<span class="neg" style="font-size:12px">${esc(T.exps.error)}</span>`; return; }
   if (!T.exps.length) { el.innerHTML = `<span class="mut" style="font-size:12px">Loading expiries...</span>`; return; }
-  const shown = T.exps.slice(0, T.showAllExps ? 40 : 6);
+  const shown = T.showAllExps ? T.exps : T.exps.slice(0, 6);
   const lab = e => { const d = new Date(e.date + "T12:00:00");
     return e.dte === 0 ? "0DTE" : `${d.toLocaleDateString("en-US", {weekday: "short"})} ${d.getDate()} ${MONTHS[d.getMonth()]}`; };
   el.innerHTML = shown.map(e => `<button type="button" class="btn${e.date === T.exp ? " on" : ""}" data-exp="${e.date}" title="${e.date}">${lab(e)}<small>${e.dte}d</small></button>`).join("")
@@ -2093,7 +2100,7 @@ function renderTicket() {
     const tR = (v, r) => r != null ? `${r.toFixed(2)}R` : "";
     const exitTxt = o ? (p.side === "LONG" ? "SELL_TO_CLOSE" : "BUY_TO_CLOSE") : "";
     calc.innerHTML = `
-      <div class="pr"><span class="mut">${verb} ${qty(p.qty)} ${esc(name)}, ${ENTRY_TXT[p.entry] || "limit"}${offTxt(p.entry_offset)}</span><span class="num">${p.market ? "~" : ""}${esc(p.limit)}</span></div>
+      <div class="pr"><span class="mut">${verb} ${qty(p.qty)} ${esc(name)}, ${ENTRY_TXT[p.entry] || "limit"}${midTxt(p)}${offTxt(p.entry_offset)}</span><span class="num">${p.market ? "~" : ""}${esc(p.limit)}</span></div>
       ${!p.has_stop ? `<div class="pr"><span class="mut">No stop: add one later in Manage</span><span class="num neg">none</span></div>`
       : p.trail ? `<div class="pr"><span class="mut">Stop: trailing ${p.trail.link === "PERCENT" ? p.trail.offset + "%" : "$" + p.trail.offset.toFixed(2)} from ${p.trail.basis.toLowerCase()} · ${qty(p.qty)}</span><span class="num neg">starts ${esc(p.trail_start)}</span></div>`
       : `<div class="pr"><span class="mut">Stop (market) ${qty(p.qty)}${o ? ` · ${exitTxt}, held at Schwab` : ""}</span><span class="num neg">${esc(p.stop)}</span></div>`}

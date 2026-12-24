@@ -181,8 +181,13 @@
     if (!S.exps.length) { el.innerHTML = `<span class="mut" style="font-size:12px">Loading expiries...</span>`; return; }
     const day = e => new Date(e.date + "T12:00:00");
     const lab = e => e.dte === 0 ? "0DTE" : `${day(e).getDate()} ${MONTHS[day(e).getMonth()]}`;
-    el.innerHTML = S.exps.slice(0, 10).map(e => `<button type="button" class="btn${e.date === S.exp ? " on" : ""}" data-exp="${e.date}"
-      title="${day(e).toLocaleDateString("en-US", {weekday: "long"})} ${e.date}">${lab(e)}${e.dte ? `<small>${e.dte}d</small>` : ""}</button>`).join("");
+    // The first 9 and "more" (two rows), or every expiry Schwab lists. A picked later one stays in sight.
+    const few = S.exps.length > 10 && !S.allExps, shown = few ? S.exps.slice(0, 9) : S.exps;
+    const pick = few && S.exp && !shown.some(e => e.date === S.exp) ? S.exps.find(e => e.date === S.exp) : null;
+    if (pick) shown[8] = pick;
+    el.innerHTML = shown.map(e => `<button type="button" class="btn${e.date === S.exp ? " on" : ""}" data-exp="${e.date}"
+      title="${day(e).toLocaleDateString("en-US", {weekday: "long"})} ${e.date}">${lab(e)}${e.dte ? `<small>${e.dte}d</small>` : ""}</button>`).join("")
+      + (S.exps.length > 10 ? `<button type="button" class="btn ghost" data-more="1" title="${few ? `Show all ${S.exps.length} expiries` : "Show the first ones only"}">${few ? "more" : "less"}</button>` : "");
   }
   function showName() {
     const c = S.chain;
@@ -234,6 +239,7 @@
   $("sp-und").addEventListener("input", () => { clearTimeout(undTimer); undTimer = setTimeout(loadExps, 400); });
   $("sp-exp").addEventListener("click", e => {
     const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.more) { S.allExps = !S.allExps; renderExps(); return; }      // only the list: the strikes picked stay
     S.exp = b.dataset.exp; S.near = S.far = null; renderExps(); loadChain(); renderWidths(); edited();
   });
   $("sp-pc").addEventListener("click", e => {
