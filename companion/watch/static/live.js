@@ -61,7 +61,7 @@
 
   const chip = document.createElement("span");
   chip.id = "live-chip";
-  $("health").after(chip);
+  $("fresh").before(chip);      // after the connection, also when One screen has moved that one
   const modal = document.createElement("div");
   modal.id = "live-modal";
   modal.hidden = true;

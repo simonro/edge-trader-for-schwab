@@ -118,9 +118,11 @@ def demo_state(now: datetime | None = None) -> dict:
          "entry_status": "FILLED", "status": "ACCEPTED", "stop": "249.40", "target": "254.85", "protection": "CLOSED",
          "ticket_id": "demo-4", "order_id": 8990, "detail": None},
     ]
+    for p in positions:
+        p["original_qty"] = p["qty"]
     a = positions[1]
     a.update(realized_qty=30.0, realized=44.4, realized_pct=round(44.4 / (a["avg_price"] * 30) * 100, 4),
-             round_cost=a["avg_price"] * (a["qty"] + 30))           # AMD: a partial is out
+             original_qty=a["qty"] + 30.0, round_cost=a["avg_price"] * (a["qty"] + 30))           # AMD: a partial is out
     # Invented Schwab fill ids ("<activityId>:<item>"), so the journal panels can be tried.
     # PLTR has none yet: it shows "waiting for Schwab's fill".
     for p, ids in zip(positions, (["91001:0"], ["91011:0", "91012:0"], ["91051:0"], [], ["81041:0"])):
@@ -196,8 +198,11 @@ def demo_expirations(underlying: str) -> list[dict]:
     return out
 
 
-def demo_chain(underlying: str, expiration: str, put_call: str, strikes: int = 16) -> dict:
+def demo_chain(underlying: str, expiration: str, put_call: str, strikes=16) -> dict:
     from datetime import date
+    from .trading import chain_strikes
+    strikes = chain_strikes(strikes)
+    strikes = 60 if strikes == "all" else strikes
     und = (underlying or "").upper().strip()
     spot = _DEMO_LAST.get(und)
     if spot is None:

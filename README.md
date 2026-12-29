@@ -23,7 +23,7 @@ buttons and keys, and position alerts sit beside it. It runs on your own compute
 **What this is not:** not financial advice, not a signal service, not affiliated with or endorsed by
 Charles Schwab. Every screenshot below is invented demo data, not anyone's real account.
 
-![The dashboard: open trades on the left, the selected trade with its price ladder and actions in the middle, the New trade ticket on the right](docs/screenshot-dashboard.png)
+![The dashboard: open trades on the left, the selected trade with its chart and its Stop, Target, Partial and Add cards in the middle, the New trade ticket on the right](docs/screenshot-dashboard.png)
 
 [![Watch on YouTube: This Free Tool Is a Game Changer for thinkorswim Day Traders](docs/video-thumbnail.jpg)](https://youtu.be/41VQNmCN2r4)
 
@@ -87,7 +87,10 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   shares or contracts yourself. Sizing by quantity also allows **no stop** (a red warning and a
   confirmation on every click) and either way you can send **no target**. The order then carries only
   what you picked; add the missing stop or target later from the trade (Set stop / Set target), and
-  once it has both they are paired as one OCO.
+  once it has both they are paired as one OCO. **Stop + target** sends both in one click. If one of them
+  is already working, the app asks first, cancels it, waits until Schwab confirms it is gone, then sends
+  the pair (some accounts reject a new pair while the old stop still works). If Schwab refuses the pair,
+  the stop goes back in alone.
 - **Day or GTC exits (stocks):** the stop and target end at the close unless you pick GTC; then they stay at
   Schwab overnight. The entry itself is always Day. On an open trade, the Day | GTC switch on the Stop
   and Target rows sends the same stop and target again with the other duration (with two targets, the farther
@@ -99,6 +102,8 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   (Schwab cancels the stop and target when the limit enters), and only Close and Cancel orders are taken for it.
   When it fills, the app puts the same stop and target back once on what is left (only while the app runs).
   All sends the whole position: with Keep working, as one working limit.
+- **Partials by what is left or by the original size (new in 1.9.2):** 25, 50 and 75% can be a part of the
+  shares you still hold or of the size you started with. Each button shows the count it sends.
 - **P&L in percent:** a small grey percent next to every dollar P&L (open, realized, closed trades), from the
   money in the trade. Options show percent of the premium; spreads and futures show none.
 - **Options on the ticket:** switch the ticket to Option, type the underlying, pick the expiry, calls
@@ -106,6 +111,8 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   open or sell to open. Stop and targets are option prices; contracts are sized from your risk (one
   contract = 100 shares of premium). The same one-click bracket goes to Schwab, with limit entries
   only (mid, ask or bid) and a warning on wide markets and on every sell to open.
+- **Strikes and a payoff chart (new in 1.9.2):** list 10, 20, 40 or all strikes around the money, and see max
+  gain, max loss and breakeven at expiry before you send. Hover the chart for values. Before fees.
 - **Vertical spreads:** switch the ticket to Spread, pick the underlying, debit or
   credit, expiry, calls or puts, click the near strike and pick the width. The ticket says the trade in
   plain words (bull put, bear call, bull call or bear put: where you keep the credit, breakeven, where you
@@ -114,8 +121,14 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
   preview accepts it. Each spread then gets its own workbench: live P&L and R against the max loss,
   close all or part of it, a GTC profit target (25, 50 or 75% of the max gain, or your price) and an
   app-watched stop (see Good to know).
-- **Cockpit layout (new in 1.4.0):** the page's layout from 1.4.0 on (it replaces the old Classic
-  layout). The selected trade gets a price ladder at true price spacing: last price, entry, stop,
+- **One screen layout (new in 1.9.2, the default):** the selected trade in the middle: its chart with your
+  stop and target as lines, a bar from the stop to the target, and Stop, Target, Partial and Add as four cards
+  under it. Your trades are on the left, each with its own small bar and its own warnings, and the ticket is on
+  the right. Spreads use the same layout. The switch in the header goes back to Cockpit; the page remembers it.
+- **Hide a carried position (new in 1.9.2):** the Hide link takes a position you always hold, like a money
+  market fund, off the lists. It still counts in the totals, a symbol you trade that day shows again, and a
+  problem on it (an order with an unclear outcome, a stop on part of it) is still shown.
+- **Cockpit layout:** the other layout, one click away in the header. The selected trade gets a price ladder at true price spacing: last price, entry, stop,
   target and 1R levels, with your exits as cards beside it. Drag a stop or target line to a new price: the drag only
   fills the price box, and nothing is sent until you click the button. Spreads get their own ladder
   (net price from 0 to the width, max gain and max loss in dollars and R). An attention bar lists what
@@ -212,11 +225,15 @@ Keys live in `.env` on your machine, which is never committed. Do not share or c
 
 ## Screenshots
 
-**The selected trade.** The price ladder shows where price sits between your original stop, the
-current stop and the target; drag a line to set a price, and the button sends. Trail options open in
-place, with where the trail would start and a warning when it would be looser than your stop.
+**The selected trade (One screen).** The bar shows where price sits between your original stop, the
+current stop and the target. Under it, one card each for the stop, the target, partials and adding shares.
 
-![The workbench with the trailing stop options open](docs/screenshot-workbench.png)
+![The bar and the Stop, Target, Partial and Add cards of the selected trade](docs/screenshot-workbench.png)
+
+**Cockpit.** The other layout, one click away in the header: a price ladder at true spacing. Drag a line to
+set a price, and the button sends.
+
+![The Cockpit layout with its price ladder](docs/screenshot-cockpit.png)
 
 **New trade.** Pick the risk, the entry price and the targets; the plan shows the exact orders and the
 risk before you send.

@@ -46,16 +46,17 @@ def register(app, poller, guard, extra_quotes: list, demo: bool = False, windows
     # candle store, no quotes, no relay), so a new position's chart does not start empty.
     watch.chart_keep = (lambda: [*charts.kept(), *warm()]) if warm else charts.kept
     watch.chart_quotes = charts.on_quotes
-    if demo:
-        _demo_feed(charts, lambda: held(), lambda: poller.snapshot().get("positions") or [])
-    else:
-        extra_quotes.append(charts.symbols)
-        poller.watch_history = (charts.history_want, charts.history_done)
-    app.state.charts = charts
-
     def held() -> set[str]:
         return {p.get("symbol") for p in (poller.snapshot().get("positions") or [])
                 if p.get("asset_type") in STOCK_TYPES and p.get("symbol")}
+
+    if demo:
+        _demo_feed(charts, held, lambda: poller.snapshot().get("positions") or [])
+    else:
+        extra_quotes.append(charts.symbols)
+        poller.watch_history = (charts.history_want, charts.history_done)
+        poller.watch_history_first = charts.history_first
+    app.state.charts = charts
 
     async def body_of(request: Request) -> dict:
         raw = await request.body()

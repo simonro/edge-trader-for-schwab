@@ -515,6 +515,12 @@ def test_set_target_sends_one_gtc_paired_close_of_what_is_held(desk):
     sp = desk.book.get(sid)
     assert sp["target_order_id"] == 800 and sp["state"] == "OPEN" and sp["detail"] == "target sent at 0.60"
     assert desk.close_plan(sid)["working"][0]["role"] == "target"
+    # A plan that cannot be priced still says the target works: the page must never read it as "no target".
+    p = desk.close_plan(sid, "limit", None)
+    assert not p["ok"] and p["working"][0]["role"] == "target"
+    desk.held_quotes = lambda sym: {**quote(sym), "realtime": False}
+    p = desk.close_plan(sid)
+    assert not p["ok"] and p["working"][0]["role"] == "target"
 
 
 def test_moving_a_target_cancels_it_first_even_when_the_sweep_still_lists_it(desk):

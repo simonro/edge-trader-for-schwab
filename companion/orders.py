@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .bracket import asset_of
+
 TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "REPLACED"}
 # Resting at the broker and able to execute now: the only states that protect a position.
 LIVE = {"WORKING", "PENDING_ACTIVATION", "ACCEPTED", "QUEUED", "AWAITING_STOP_CONDITION",
@@ -94,7 +96,7 @@ def _walk(o: dict, group_id: int, group_type: str, parent_id: int | None,
                 status=status,
                 symbol=ins.get("symbol", "?"),
                 underlying=ins.get("underlyingSymbol") or ins.get("symbol", "?"),
-                asset_type=ins.get("assetType", "?"),
+                asset_type=asset_of(ins, "?"),
                 instruction=instruction, effect=effect, order_type=order_type,
                 qty=remaining * ratio,
                 filled=_num(o.get("filledQuantity")) or 0.0,
@@ -208,7 +210,7 @@ def stuck_entries(orders: list[dict], known_terminal: set[int] | None = None) ->
         leg = legs[0]
         ins = leg.get("instrument") or {}
         side = OPENING.get(leg.get("instruction"))
-        asset = ins.get("assetType")
+        asset = asset_of(ins)
         if side is None or asset not in ("EQUITY", "OPTION") or leg.get("positionEffect") == "CLOSING":
             continue
         filled = _num(o.get("filledQuantity")) or 0.0

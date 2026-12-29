@@ -12,7 +12,8 @@ using the same Schwab login):
     transactions, 3 days  every 10 min     (late corrections to earlier sessions)
     order_details         as needed        (orders that drop out of the working set)
     price_history         0 to 4           (chart candles, optional watch and charts packages: only
-                                            while under 58 requests in the minute, shed first; on
+                                            while under 58 requests in the minute (67 for the first
+                                            read of a chart on screen), shed first; on
                                             its own thread with its own read-only client, so a slow
                                             read never holds up the polls above)
                                      ----
@@ -46,6 +47,7 @@ ORDER_SWEEP_DAYS = 59      # orders endpoint accepts at most ~60 days
 SWEEP_STATUSES = ("WORKING", "PENDING_ACTIVATION")
 MAX_PER_MIN = 70           # hard ceiling for this app, leaves room for other apps on the same login
 HISTORY_HEADROOM = 12      # chart candles are asked only while this many requests of the minute are unused
+HISTORY_FIRST = 3          # ... and this many for a chart on screen that has no candles at all yet
 HISTORY_EVERY = 2.0        # seconds between two chart reads at the very least
 HISTORY_LIMITED = 300.0    # after any 429: no chart reads for this long
 QUOTE_SYMBOLS = 200        # symbols in the one batched quote read
@@ -104,6 +106,9 @@ class Poller:
         # price_history arguments, or None; done(symbol, json or None) takes the answer. One request at
         # a time, only with budget to spare, shed first: it never takes a slot the core polls need.
         self.watch_history = None
+        # Optional: () -> True while a chart on screen still has no candles from Schwab (its first read may
+        # use the last of the budget: a ticket being filled in would otherwise keep the chart empty).
+        self.watch_history_first = None
         self._next_history = 0.0
         self._hclient = None         # the history thread's own read-only client
         self._hthread: threading.Thread | None = None
@@ -206,8 +211,7 @@ class Poller:
             self.store.log_request(name, started, False, None, repr(e)[:300])
             log.warning("%s failed: %r", name, e)
             return None
-        self.store.log_request(name, started, True, 200, None)
-        return data
+        return data            # a read that worked is not logged: only failures are worth a row
 
     def _ok(self, name: str) -> None:
         """Mark an endpoint fresh only after its data was validated and stored."""
@@ -301,6 +305,7 @@ class Poller:
             self._gtc_update(data)
             self._follow(self._gtc_due(touched_only=True))
         elif name == "orders_sweep":
+            self._sweep_at = time.monotonic()
             found: dict[int, dict] = {}
             for status in SWEEP_STATUSES:
                 data = self._call(name, lambda st=status: self.client.account_orders(
@@ -405,6 +410,18 @@ class Poller:
 
     def _unread_symbols(self) -> set[str]:
         return {s for syms in self._gtc_unread().values() for s in syms}
+
+    def _sweep_due(self) -> bool:
+        """An action touched a symbol that has older working orders: read those again right after it, and
+        once more when it must be over. Else a stop it cancelled would count as protection until the next sweep."""
+        from .trading import order_symbols
+        touched = getattr(self.trader, "touched", None) or {}
+        at, now = getattr(self, "_sweep_at", None), time.monotonic()
+        if at is None or not touched:
+            return False
+        older = [o for oid, o in self.orders_sweep.items() if oid not in self.orders_today]
+        act = max((touched.get(s, 0.0) for o in older for s in order_symbols(o)), default=0.0)
+        return bool(act) and any(at < act + s <= now for s in (3.0, RECHECK_AFTER))
 
     def _mark_unread(self, st: dict) -> None:
         unread = self._gtc_unread()
@@ -675,6 +692,18 @@ class Poller:
         live = (self._fresh("quotes") and self._fresh("account") and self._fresh("transactions")
                 and self._orders_fresh() and market_open())
         now_ms = time.time() * 1000
+        store = self.trader.store
+        today = datetime.now(ET).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        if getattr(self, "_be_day", None) != today:
+            for tid in store.expire_auto_be(today.isoformat()):
+                log.info("Auto B/E of ticket %s expired: its day ended", tid)
+            self._be_day = today
+        if not getattr(self, "_be_recovered", False):     # the app stopped in the middle of a move
+            for tid, sym in store.auto_be_sending():
+                text = "the app stopped while moving the stop to break-even: it MAY have moved. Check thinkorswim."
+                if store.set_auto_be(tid, "FAILED", text, only_from="SENDING"):
+                    store.log_action("auto_be", sym, None, "FAILED", text)
+            self._be_recovered = True         # only now: a busy file is tried again on the next turn
         for p in st.get("positions") or []:
             r = p.get("r")
             ab = self.trader.store.auto_be(r["ticket_id"]) if r else None
@@ -848,6 +877,9 @@ class Poller:
                     continue
 
                 changed = False
+                self.store.flush_late()
+                if self._sweep_due():
+                    self._next["orders_sweep"] = 0.0
                 for name, every in INTERVALS.items():
                     if time.monotonic() >= self._next[name]:
                         self._next[name] = time.monotonic() + every
@@ -896,8 +928,11 @@ class Poller:
                 # for minutes, well beyond the pause every request takes.
                 self._next_history = time.monotonic() + HISTORY_LIMITED
                 return
-            if self._used() + 1 > MAX_PER_MIN - HISTORY_HEADROOM:
+            used = self._used() + 1
+            if used > MAX_PER_MIN - HISTORY_FIRST:
                 return                       # optional work is skipped, never queued
+            if used > MAX_PER_MIN - HISTORY_HEADROOM and not (self.watch_history_first and self.watch_history_first()):
+                return
             client = self._history_api()
             if client is None:
                 return

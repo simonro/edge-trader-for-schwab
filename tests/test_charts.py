@@ -379,6 +379,33 @@ def test_daily_cells_get_their_own_history_reads_in_turn():
     assert ch.daily.snapshot("NVDA") is None                              # no D or W cell shows it any more
 
 
+def test_a_first_read_is_waiting_only_while_a_chart_on_screen_has_no_candles():
+    c = Clock(et(10, 0, day=23) + 5)
+    b = BarStore(clock=c, mono=c)
+    b.keep([], ["NVDA", "SPY"])
+    assert b.first_read_waiting() is False                                # nobody is looking at them
+    b.on_screen(["NVDA"], [])
+    assert b.first_read_waiting() is True and b.history_want() == "NVDA"
+    assert b.first_read_waiting() is False                                # asked, not answered yet: not asked twice
+    b.history_done("NVDA", None)
+    c.t += 31
+    b.on_screen(["NVDA"], [])
+    assert b.first_read_waiting() is True                                 # it failed: once more after the pause
+    b.history_want()
+    b.history_done("NVDA", {"candles": [schwab(et(9, 59, day=23))]})
+    c.t += 120
+    b.on_screen(["NVDA"], [])
+    assert b.first_read_waiting() is False                                # a refresh is never a first read
+
+
+def test_a_daily_chart_also_counts_as_waiting_for_its_first_read():
+    ch, w, c, _ = charts()
+    assert ch.daily.first_read_waiting() is False
+    ch.feed({"win": "1", "cells": [cell("NVDA", tf="D")]})
+    assert ch.daily.first_read_waiting() is True and ch.history_first() is True
+    assert ch.daily.want() == "NVDA" and ch.daily.first_read_waiting() is False
+
+
 def test_active_symbol_levels_and_layouts_are_saved():
     ch, _, _, store = charts()
     assert ch.set_active("nvda", "pad") == {"symbol": "NVDA", "seq": 1, "source": "pad"}

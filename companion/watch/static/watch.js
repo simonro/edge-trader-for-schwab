@@ -12,6 +12,7 @@
   css.textContent = `
     #watch-bar { display: flex; align-items: center; gap: 10px; padding: 5px 16px; min-height: 30px; font-size: 12px;
       border-bottom: 1px solid var(--line); background: var(--panel2); color: var(--muted); }
+    #watch-bar .wbad { display: none; }
     #watch-bar:empty { display: none; }
     #watch-bar .wst { font: 700 10.5px var(--sans); letter-spacing: .6px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line-hi); }
     #watch-bar .wst.watching { color: var(--green); border-color: rgba(63,182,139,.5); }
@@ -90,7 +91,7 @@
   const baseWorkspace = renderWorkspace;
   renderWorkspace = (p, st) => {
     const html = baseWorkspace(p, st);
-    if (!p || p.asset_type === "OPTION") return html;
+    if (!p || p.asset_type === "OPTION" || html.includes("one-other")) return html;      // another symbol's chart: not this trade's quote
     const strip = l1Html(p.symbol);
     if (!strip) return html;
     const at = html.indexOf('<div class="cw-body">');
@@ -136,7 +137,8 @@
     const recent = a && Date.now() / 1000 - a.at < 600;
     bar.className = Date.now() < W.flashUntil ? "flash" : "";
     bar.innerHTML = `<span class="wst ${esc(state || "")}">ALERTS ${label}</span>
-      <span>${state === "watching" ? `${n} stock${n === 1 ? "" : "s"} · ${esc(feed)}` : esc(why || "")} · ${esc(tgTxt)}</span>
+      ${state === "watching" && (/FAILING/.test(tgTxt) || /off:/.test(feed)) ? `<span class="wbad amb">${esc([/off:/.test(feed) ? "Scanner off" : "", /FAILING/.test(tgTxt) ? tgTxt : ""].filter(Boolean).join(" · "))}</span>` : ""}
+      <span class="winfo">${state === "watching" ? `${n} stock${n === 1 ? "" : "s"} · ${esc(feed)}` : esc(why || "")} · ${esc(tgTxt)}</span>
       ${state === "watching" && blind.length ? `<span class="amb"><b>NOT watched:</b> ${blind.map(([k, v]) => `${esc(k)} (${esc(v)})`).join(", ")}</span>` : ""}
       <span class="wlast">${recent ? `${esc(tm(a.at))} ${esc(a.text)}` : ""}</span>
       <button type="button" class="btn sm ghost wbtn" id="watch-open">Alerts${(d.alerts || []).length ? ` (${d.alerts.length})` : ""}</button>`;

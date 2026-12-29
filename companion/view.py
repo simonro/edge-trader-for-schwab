@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
+from .bracket import asset_of
 from .orders import PendingOrder, pending_orders, stop_coverage, stuck_entries
 from .pnl import (Book, Fill, build_book, fills_from_transactions, opening_inventory,
                   session_day)
@@ -32,6 +33,64 @@ def _f(x) -> float:
         return float(x or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def original_size(trade, side: str, size: float, held: float) -> float | None:
+    """The largest size held in this round trip, for a partial that is a percent of the original (Simon,
+    2026-12-27): an add past it raises it, a partial never lowers it. None when it is not surely known: no known
+    start, or the fills (held, signed) do not add up to exactly what Schwab holds. trade and held come from
+    fills_with_orders, so a fill the orders already show counts before Schwab lists its transaction."""
+    if trade is None or trade.opened is None or trade.side != side \
+            or abs((held if side == "LONG" else -held) - size) > 1e-9 or trade.max_qty + 1e-9 < size:
+        return None
+    return trade.max_qty
+
+
+def fills_with_orders(fills: list[Fill], orders: list[dict]) -> list[Fill]:
+    """The fills plus the stock and option executions the orders show that /transactions does not list yet
+    (matched by order id and symbol), in time order. A close and a smaller re-entry not listed yet would
+    otherwise be measured by the OLD trade's size. Used only for original_size, never for P&L."""
+    listed: dict[tuple, float] = {}
+    for f in fills:
+        listed[(f.order_id, f.symbol)] = listed.get((f.order_id, f.symbol), 0.0) + abs(f.qty)
+    extra: list[Fill] = []
+    seen: set = set()
+
+    def walk(o):
+        legs, oid = o.get("orderLegCollection") or [], o.get("orderId")
+        if legs and oid not in seen:
+            seen.add(oid)
+            runs: dict[int, list] = {}
+            for act in o.get("orderActivityCollection") or []:
+                if act.get("executionType") == "FILL":
+                    for e in act.get("executionLegs") or []:
+                        leg = next((l for l in legs if l.get("legId") == e.get("legId")), legs[0] if len(legs) == 1 else None)
+                        when = _t(e.get("time"))
+                        if leg and when and _f(e.get("quantity")) > 0:
+                            runs.setdefault(legs.index(leg), []).append((when, _f(e.get("quantity")), _f(e.get("price"))))
+            for k, rows in runs.items():
+                ins, instr = legs[k].get("instrument") or {}, legs[k].get("instruction") or ""
+                sym = ins.get("symbol")
+                if asset_of(ins) not in ("EQUITY", "OPTION") or not sym:
+                    continue
+                rows.sort(key=lambda r: r[0])
+                missing = sum(r[1] for r in rows) - listed.get((oid, sym), 0.0)
+                for when, n, price in reversed(rows):          # the newest ones are those not listed yet
+                    take = min(n, missing)
+                    if take <= 1e-9:
+                        break
+                    missing -= take
+                    extra.append(Fill(id=f"order-{oid}:{len(extra)}", order_id=oid, time=when, symbol=sym,
+                                      asset_type=asset_of(ins), underlying=ins.get("underlyingSymbol") or sym,
+                                      qty=take if instr.startswith("BUY") else -take, price=price, multiplier=1.0, fees=0.0,
+                                      effect="OPENING" if instr in ("BUY", "SELL_SHORT", "BUY_TO_OPEN", "SELL_TO_OPEN")
+                                      else "CLOSING"))
+        for ch in o.get("childOrderStrategies") or []:
+            walk(ch)
+
+    for o in orders:
+        walk(o)
+    return sorted([*fills, *extra], key=lambda f: f.time) if extra else fills
 
 
 def pct_of(pnl, price, qty, mult) -> float | None:
@@ -129,12 +188,14 @@ def _held(p: dict, side: str, qty: float) -> str:
 
 
 def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: Book,
-                   orders_fresh: bool) -> list[dict]:
+                   orders_fresh: bool, book_now: Book | None = None) -> list[dict]:
     rows = []
+    book_now = book_now or book
+    open_now = {t.symbol: t for t in book_now.open_trades()}
     for p in account.get("positions") or []:
         ins = p.get("instrument") or {}
         sym = ins.get("symbol", "?")
-        at = ins.get("assetType", "?")
+        at = asset_of(ins, "?")
         qty = _f(p.get("longQuantity")) - _f(p.get("shortQuantity"))
         if abs(qty) < 1e-9:
             continue
@@ -201,6 +262,8 @@ def _position_rows(account: dict, pend: list[PendingOrder], quotes: dict, book: 
             # round trip's own average entry: realized on the shares sold, total on the largest size held.
             "realized_pct": (pct_of(open_trade.net, open_trade.avg_entry, open_trade.exit_qty, mult)
                              if open_trade and open_trade.exit_qty else None),
+            "original_qty": original_size(
+                open_now.get(sym), side, size, sum(lot[0] for lot in book_now.open_lots.get(sym, []))) if orders_fresh else None,
             "round_cost": (abs(open_trade.avg_entry * open_trade.max_qty * mult)
                            if open_trade and open_trade.avg_entry and open_trade.max_qty else None),
             "fill_ids": list(open_trade.fills) if open_trade else [],
@@ -281,7 +344,7 @@ def _filled_in_orders(orders: list[dict], day) -> float:
     def walk(o):
         nonlocal total
         legs = o.get("orderLegCollection") or []
-        if legs and all((l.get("instrument") or {}).get("assetType") in ("EQUITY", "OPTION") for l in legs):
+        if legs and all(asset_of(l.get("instrument")) in ("EQUITY", "OPTION") for l in legs):
             # Each execution carries its own time: an old GTC order that fills today counts today.
             for act in o.get("orderActivityCollection") or []:
                 if act.get("executionType") != "FILL":
@@ -317,7 +380,9 @@ def build_state(*, account: dict | None, orders: list[dict], txns: list[dict], q
     pend = pending_orders(orders, known_terminal)
     acct = (account or {}).get("securitiesAccount") or {}
 
-    positions = _position_rows(acct, pend, quotes, book, orders_fresh) if acct else []
+    all_fills = fills_with_orders(fills, orders)
+    book_now = book if all_fills is fills else build_book(all_fills, opening_inventory(all_fills, prev_session, eq_today))
+    positions = _position_rows(acct, pend, quotes, book, orders_fresh, book_now) if acct else []
     closed_today = sorted(book.closed_on(eq_today, {"EQUITY", "OPTION"})
                           + book.closed_on(fut_today, {"FUTURE"}),
                           key=lambda t: t.closed, reverse=True)

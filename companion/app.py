@@ -389,6 +389,10 @@ async def ui_prefs_set(request: Request):
         if body["partMode"] not in ("mid", "market", "ask", "bid", "bidplus", "askminus"):
             raise HTTPException(400, "partMode must be mid, market, ask, bid, bidplus or askminus")
         prefs["partMode"] = body["partMode"]
+    if "partOf" in body:
+        if body["partOf"] not in ("left", "original"):
+            raise HTTPException(400, "partOf must be left or original")
+        prefs["partOf"] = body["partOf"]
     if "offsets" in body:
         # Ask / Bid price offsets in dollars per row type: stocks, whole cents, within a dollar.
         v = body["offsets"]
@@ -407,6 +411,12 @@ async def ui_prefs_set(request: Request):
         if len(vals) != 4 or any(not (0 < v <= 100000) for v in vals):
             raise HTTPException(400, "four risk amounts above $0")
         prefs["riskChoices"] = vals
+    if "hiddenSyms" in body:
+        # Carried positions left out of the lists (display only).
+        v = body["hiddenSyms"]
+        if not isinstance(v, list) or len(v) > 200 or not all(isinstance(s, str) and 0 < len(s) <= 40 for s in v):
+            raise HTTPException(400, "hiddenSyms must be a short list of symbols")
+        prefs["hiddenSyms"] = sorted(set(v))
     if "nostopOk" in body:
         # Cockpit: positions Simon holds without a stop on purpose ("SYM|SIDE|QTY" -> when). A new
         # size or side is a new key, so the alarm comes back by itself.
@@ -552,7 +562,7 @@ async def ticket_chain(request: Request):
     try:
         out = await run_in_threadpool(trader.chain, str(body.get("underlying") or ""),
                                       str(body.get("expiration") or ""), str(body.get("put_call") or ""),
-                                      int(body.get("strikes") or 16))
+                                      body.get("strikes") or 16)
         return {"ok": True, **out}
     except Exception as e:
         return {"ok": False, "error": f"{e}"[:200]}
@@ -719,10 +729,16 @@ async def position_partial(request: Request):
     sym = str(body.get("symbol") or "").upper().strip()
     pos = next((p for p in (poller.snapshot().get("positions") or []) if p["symbol"] == sym), None)
     prior = ((pos or {}).get("trail") or {}).get("level")
+    of = body.get("of", "left")
+    if of not in ("left", "original"):
+        return {"ok": False, "symbol": sym, "error": "A percent is of what is left or of the original. Nothing sent."}
+    # The original size is the server's own; the page only says what its button showed.
+    original = ({"size": (pos or {}).get("original_qty"), "side": (pos or {}).get("side"), "n": body.get("n"), "closes": body.get("closes") is True}
+                if of == "original" else None)
     return await run_in_threadpool(trader.take_partial, sym, body.get("pct"), body.get("shares"),
                                    poller.order_snapshot(), set(poller.terminal), body.get("mode") or "mid", prior,
                                    body.get("confirm_leg") is True, _trail_choice(body), (pos or {}).get("trail"),
-                                   body.get("offset"), body.get("only_part") is True, body.get("rest") is True)
+                                   body.get("offset"), body.get("only_part") is True, body.get("rest") is True, original)
 
 
 @app.post("/api/position/add")
@@ -759,6 +775,18 @@ async def position_set_target(request: Request):
                                    ((pos or {}).get("trail") or {}).get("level"), _trail_choice(body),
                                    (pos or {}).get("trail"), body.get("expect") if "expect" in body else None,
                                    body.get("exit_tif"))
+
+
+@app.post("/api/position/exits")
+async def position_exits(request: Request):
+    """One stop + one target for the whole position as one OCO ({"stop", "target"}; a blank one keeps the
+    working price). With one exit already working the answer is needs_swap and nothing is sent; the page asks,
+    then sends that back as "swap": the old exit is cancelled and confirmed gone before the pair goes in."""
+    _guard(request)
+    body = await request.json()
+    return await run_in_threadpool(trader.set_exits, str(body.get("symbol") or ""), body.get("stop"), body.get("target"),
+                                   poller.order_snapshot(), set(poller.terminal), body.get("exit_tif"),
+                                   (body.get("swap") or "unreadable") if "swap" in body else None)
 
 
 def _trail_choice(body: dict) -> dict | None:

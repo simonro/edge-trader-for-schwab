@@ -180,6 +180,7 @@ def fake_poller(sent=0):
     p._cooldown_until = 0.0
     p._next_history = 0.0
     p._stop = types.SimpleNamespace(is_set=lambda: False, wait=lambda s: None)
+    p.watch_history_first = None
     p.fresh = {}
     p.store = types.SimpleNamespace(log_request=lambda *a: None)
     resp = types.SimpleNamespace(status_code=200, content=b"x", json=lambda: {"candles": []}, headers={}, text="")
@@ -206,6 +207,24 @@ def test_poller_reads_history_only_with_budget_to_spare():
     cool.watch_history = (lambda: ("AMD", {}), lambda s, d: None)
     cool._history_step()
     assert calls3 == []
+
+
+def test_a_chart_on_screen_without_candles_gets_its_first_read_on_a_busy_minute():
+    """A ticket being filled in pushes the minute over the charts' share: the empty chart still loads."""
+    busy = poller_mod.MAX_PER_MIN - poller_mod.HISTORY_HEADROOM
+    first = [True]
+    p, calls = fake_poller(sent=busy)
+    p.watch_history = (lambda: ("NVDA", {}), lambda s, d: None)
+    p.watch_history_first = lambda: first[0]
+    p._history_step()
+    assert calls == [("NVDA", {})]
+    first[0], p._next_history = False, 0.0                                # it has its candles: back to the normal share
+    p._history_step()
+    assert len(calls) == 1
+    full, calls2 = fake_poller(sent=poller_mod.MAX_PER_MIN - poller_mod.HISTORY_FIRST)
+    full.watch_history, full.watch_history_first = (lambda: ("NVDA", {}), lambda s, d: None), lambda: True
+    full._history_step()
+    assert calls2 == []                                                   # never the last ones: positions and orders come first
 
 
 def test_history_reads_have_their_own_thread_and_client():

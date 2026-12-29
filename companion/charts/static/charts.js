@@ -21,6 +21,8 @@
   const S = {cells: [], grid: 0, focus: null, busy: false, okAt: 0, fast: false, active: null, saveTimer: null, shut: false,
              told: null, relay: false, demo: false};
 
+  // One screen's chart colors (cockpit.css, "Slate"); every other chart keeps the usual ones.
+  const SLATE = {up: "92,196,154", down: "238,125,114", entry: "#7fb0f5", text: "#98a2af", line: "#2a3038", grid: "rgba(152,162,175,.07)", shade: "rgba(152,162,175,.035)"};
   const css = document.createElement("style");
   css.textContent = `
     .cc { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
@@ -115,6 +117,8 @@
   function selectedSymbol() {
     // The symbol the position chart shows: the selected stock position, or the underlying of a selected
     // option position (its chart only: an option's own stop and target are not prices of the underlying).
+    const sp = MAIN && window.SPREAD_SHOWN ? window.SPREAD_SHOWN() : null;      // One screen, a spread on it: its underlying
+    if (sp) return SYMBOL.test(sp.symbol) ? sp.symbol : null;
     const p = typeof SEL !== "undefined" && SEL ? (lastState && lastState.positions || []).find(x => x.symbol === SEL) : null;
     if (!p) return null;
     if (STOCK.has(p.asset_type)) return p.symbol;
@@ -342,6 +346,16 @@
     changed: () => { clearTimeout(S.saveTimer); S.saveTimer = setTimeout(saveLayout, 600); },
     focus: cell => { S.focus = cell; for (const c of S.cells) c.root.classList.toggle("focus", CHARTS && c === cell && S.cells.length > 1); },
     level: (op, symbol, id, price) => post("/api/charts/levels", {op, symbol, id, price}, 5000),
+    colors: () => MAIN && window.ONE_ON && ONE_ON() ? SLATE : null,
+    fitLines: () => MAIN && !!window.ONE_ON && ONE_ON(),
+    // One screen view (cockpit.js): the stop and target lines carry their dollars and R, the ladder is not there.
+    lineNote: (p, o) => {
+      if (!MAIN || !window.ONE_ON || !ONE_ON() || o.kind === "entry") return "";
+      const entry = p.r ? p.r.entry : p.avg_price, d = p.side === "LONG" ? 1 : -1;
+      if (entry == null) return "";
+      const n = (o.kind === "stop" ? p.stop_qty : o.qty) || Math.abs(p.qty), move = (Number(o.price) - entry) * d;
+      return money(move * n * (p.multiplier || 1)) + (p.r ? " " + fmtR(move / p.r.rps) : "");
+    },
   };
 
   // ---- a stop or target dragged on the chart: fills the page's price box, the page's own button sends -----
@@ -518,6 +532,8 @@
       .catch(() => { S.saveError = "Layout NOT saved: Edge Trader did not answer."; })
       .finally(topLine);
   }
+  // A spread's chart never draws a stock position's own entry, stop and target: they would read as the spread's.
+  const spreadChart = c => { const x = MAIN && window.SPREAD_SHOWN ? window.SPREAD_SHOWN() : null; return !!x && x.symbol === c.symbol; };
   function shown() {
     // The cells that are on screen right now. Only those are asked for, so only their symbols are kept.
     if (MAIN) return !S.shut && !$("charts-main").hidden ? S.cells : [];
@@ -543,7 +559,7 @@
       // Nothing typed or picked anywhere yet: start on the trade this window has selected.
       if (CHARTS && !S.asked && !(r.active || {}).symbol && typeof SEL !== "undefined" && SEL) tellTrade(SEL);
       S.asked = true;
-      for (const c of cells) c.apply(r.cells[c.id], c.symbol ? stockPos(c.symbol) : null);
+      for (const c of cells) c.apply(r.cells[c.id], c.symbol && !spreadChart(c) ? stockPos(c.symbol) : null);
       topLine();
       speedLabel();
     } catch (e) { S.fast = false; topLine(); speedLabel(); }   // no answer: never keep saying "Live"
@@ -632,7 +648,9 @@
     setInterval(readLink, 700);
     return () => {
       const pos = selectedSymbol();
-      if (pos !== V.pos) { V.pos = pos; if (pos || !LINK.symbol) V.show = pos; else V.show = LINK.symbol; }
+      const at = Math.max(typeof SEL_AT === "number" ? SEL_AT : 0, (MAIN && window.SPREAD_SHOWN && window.SPREAD_SHOWN()?.at) || 0);     // a click on the trade already selected brings its chart back
+      const id = `${pos || ""}|${(typeof SEL !== "undefined" && SEL) || ""}`;      // another trade on the same symbol counts as a new pick
+      if (id !== V.pos || (pos && at > (V.at || 0))) { V.pos = id; V.at = at; if (pos || !LINK.symbol) V.show = pos; else V.show = LINK.symbol; }
       if (LINK.got && LINK.seq !== V.seq) { const first = V.seq === undefined; V.seq = LINK.seq; if (LINK.symbol && !(first && V.show)) V.show = LINK.symbol; }
       return V.show || null;
     };
@@ -640,7 +658,7 @@
 
   // ---- main page: the chart of the selected stock position, or of a typed symbol ---------------------
   if (MAIN) {
-    try { S.shut = localStorage.getItem("watchChartShut") === "1"; } catch (e) {}
+    S.shut = false;           // always open when the page loads (Simon, 2026-12-22); hiding it lasts until then
     const box = document.createElement("div");
     box.id = "charts-main";
     box.hidden = true;
@@ -653,19 +671,36 @@
     $("cm-h").addEventListener("click", e => {
       if (e.target.closest("a, button")) return;
       S.shut = !S.shut;
-      try { localStorage.setItem("watchChartShut", S.shut ? "1" : "0"); } catch (err) {}
       follow();
     });
     // Always on the page since 2026-11-26 (Simon): with no position selected and no symbol typed it is
     // one low row with the symbol box.
     const choose = linked(() => follow());
+    // Asked while the page draws, so One screen's title and its chart never name two symbols. null: no chart on screen.
+    // CHART_OWN: the symbol of the picked trade's own chart, null when it has none (an adjusted option).
+    const quiet = fn => { try { return fn(); } catch (e) { console.error("chart symbol", e); return null; } };     // never breaks the page's drawing
+    Object.defineProperty(window, "CHART_SHOWS", {get: () => S.shut || !S.cells[0] ? null : quiet(choose)});
+    Object.defineProperty(window, "CHART_OWN", {get: () => quiet(selectedSymbol)});
+    let drawn;
     function follow() {
       const sym = choose();
       box.hidden = false;
       box.classList.toggle("shut", S.shut);
       box.classList.toggle("nosym", !sym);
       $("cm-s").textContent = S.shut ? "show" : "hide";
-      if (S.cells[0]) S.cells[0].setFollow(sym && !S.shut ? sym : null);
+      if (S.cells[0]) { S.cells[0].paint(); S.cells[0].setFollow(sym && !S.shut ? sym : null); spreadLines(S.cells[0]); }
+      const now = window.CHART_SHOWS;
+      if (now !== drawn) { drawn = now; if (window.ONE_ON && ONE_ON() && lastState) render(lastState); }     // the title follows at once
+    }
+    // A spread on One screen: its strikes and breakeven, on the chart of its own underlying only.
+    const SP_IDS = ["sp-gain", "sp-loss", "sp-be"], SP_COLOR = {up: "#5cc49a", down: "#ee7d72", "": "#c5ccd5"};
+    function spreadLines(cell) {
+      const x = window.SPREAD_SHOWN ? window.SPREAD_SHOWN() : null, on = !!x && x.symbol === cell.symbol;
+      for (const id of SP_IDS) {
+        const l = on ? x.lines.find(q => q.id === id) : null;
+        cell.setMark(id, l ? l.price : null, l ? l.title : "", l ? SP_COLOR[l.kind] : null, true);
+      }
+      cell.setBands(on ? x.bands.map(b => ({a: b.a, b: b.b, color: `rgba(${b.kind === "up" ? SLATE.up : SLATE.down},.07)`})) : []);
     }
     Promise.all([loadCell(), readLink(), fetch("/api/charts/layout?win=main", {cache: "no-store"}).then(r => r.json())]).then(([, , layout]) => {
       const cell = EdgeChart.create($("cm-b"), hooks);

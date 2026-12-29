@@ -26,7 +26,8 @@ def _parse(v: str) -> tuple[int, ...]:
 
 
 def newer(latest: str, current: str = __version__) -> bool:
-    return _parse(latest) > _parse(current)
+    # A tester on 1.9.2-beta.1 is told about the final 1.9.2 (GitHub's latest is never a pre-release).
+    return _parse(latest) > _parse(current) or ("-" in current and _parse(latest) == _parse(current))
 
 
 def _fetch(timeout: float = 3.0) -> dict | None:

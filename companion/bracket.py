@@ -41,6 +41,13 @@ PENNY_ALL_ROOTS = frozenset({"SPY", "QQQ", "IWM"})
 _C1, _C5, _C10 = Decimal("0.01"), Decimal("0.05"), Decimal("0.10")
 
 
+def asset_of(instrument: dict | None, default: str | None = None) -> str | None:
+    """The instrument's asset type as orders name it. Schwab reports ETFs (SPY, QQQ, ...) as
+    COLLECTIVE_INVESTMENT on some accounts, but takes them in an order only as EQUITY."""
+    at = (instrument or {}).get("assetType") or default
+    return EQUITY if at == "COLLECTIVE_INVESTMENT" else at
+
+
 def ticks_for(asset_type: str | None, underlying: str | None = None, is_penny: bool | None = None) -> str:
     """The price grid of an instrument (stocks and anything that is not an option: EQUITY)."""
     if (asset_type or "").upper() != "OPTION":

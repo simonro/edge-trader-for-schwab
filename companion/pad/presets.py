@@ -9,7 +9,7 @@ A layout is {"version": 1, "cols": 2-6, "buttons": [...], "rows": [...]}. Every 
     target_r (0 = none), target1_r (0 = one target; else a first target for half the shares, below
     target_r, the extra share of an odd count on the second). stop_mode "none" is a button WITHOUT a stop: shares only, no target, and
     the page asks before every send.
-  kind "position": action partial|be|target|trail|cancel|close|add, with pct or shares + price +
+  kind "position": action partial|be|target|trail|cancel|close|add, with pct + of (left|original) or shares + price +
     offset (partial), r (target, trail), or shares + price + offset + keep stop|risk (add: an entry,
     needs arming).
   hidden (optional, any button): kept in the layout but not drawn on the pad, and its key does nothing.
@@ -142,6 +142,8 @@ def clean_button(raw) -> dict:
                 if pct != int(pct):
                     raise ValueError(f"{what} percent must be a whole number")
                 out["pct"] = int(pct)
+                # Of what is left, or of the trade's original size (layouts saved before this: what is left).
+                out["of"] = _pick(raw.get("of", "left"), f"{what} percent of", ("left", "original"))
             out["price"] = _pick(raw.get("price", "mid"), f"{what} price", PRICES)
             out["offset"] = _offset(raw.get("offset"), out["price"], what)
         elif out["action"] == "add":

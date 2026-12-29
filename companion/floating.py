@@ -61,22 +61,36 @@ def _on_screen(g: dict) -> bool:
         return x > -20000 and y > -20000
 
 
+def _set_on_top(window, on: bool) -> None:
+    """Pin or unpin the window from the window's own thread. A call from the page runs on another thread, and
+    pywebview's own on_top setter changes the form from there: the window then waits for Python while Python
+    waits for the window, and it freezes for good (public issue 23). BeginInvoke only leaves a message."""
+    form = getattr(window, "native", None)
+    if form is not None and hasattr(form, "BeginInvoke"):
+        from System import Action
+        form.BeginInvoke(Action(lambda: setattr(form, "TopMost", on)))
+    else:
+        window.on_top = on            # not Windows
+
+
 class Api:
     """Called from the page as window.pywebview.api.*"""
 
     def __init__(self, kind: str):
         self.kind = kind
         self._window = None   # private: pywebview exposes public attributes to the page
+        self._top = False
 
     def pin(self, on: bool) -> bool:
-        self._window.on_top = bool(on)
+        self._top = bool(on)
+        _set_on_top(self._window, self._top)
         g = _load().get(self.kind, {})
         g["pinned"] = bool(on)
         _save(self.kind, g)
-        return self._window.on_top
+        return self._top
 
     def pinned(self) -> bool:
-        return bool(self._window.on_top)
+        return self._top
 
 
 def main() -> None:
@@ -95,18 +109,19 @@ def main() -> None:
         g = {**g, **DEFAULTS[kind], "x": None, "y": None}              # off every monitor: default size, Windows places it
     api = Api(key)
     # A chart window is a main window, not a tool on top of others: not pinned unless asked.
+    pinned = bool(g.get("pinned", kind not in ("charts", "chart")))
     win = webview.create_window(title, url, js_api=api,
                                 width=g["width"], height=g["height"], x=g.get("x"), y=g.get("y"),
-                                on_top=g.get("pinned", kind not in ("charts", "chart")), min_size=(320, 300),
+                                on_top=pinned, min_size=(320, 300),
                                 background_color="#0b0e13")
-    api._window = win
+    api._window, api._top = win, pinned
 
     def remember():
         try:
             if not _on_screen({"x": win.x, "y": win.y}):
                 return                              # closed while minimized or off every monitor: keep the last real place and size
             _save(key, {"width": win.width, "height": win.height, "x": win.x, "y": win.y,
-                         "pinned": bool(win.on_top)})
+                         "pinned": api._top})
         except Exception:
             pass
 

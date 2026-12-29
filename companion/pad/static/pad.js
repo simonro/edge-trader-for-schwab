@@ -214,9 +214,15 @@
   const priceTxt = b => !b.price ? "" : PRICE[b.price] + (b.price === "ask" || b.price === "bid" ? offTxt(b.offset) : "");
   const cents = v => Math.round(v * 100) + "c";
   const INSIDE = ["bidplus", "askminus"];
-  const partTxt = b => b.part === "shares" ? `${b.shares} sh` : `${b.pct}%`;
+  const partTxt = b => b.part === "shares" ? `${b.shares} sh` : `${b.pct}%${b.of === "original" ? " orig" : ""}`;
+  const isOrig = b => b.action === "partial" && b.part !== "shares" && b.of === "original";
   // The one-line summary on a tile. Text only: the caller escapes it (noStop is drawn apart, in red).
-  function desc(b) {
+  function desc(b, pos) {
+    if (isOrig(b)) {
+      const c = pos ? partCalc(pos, b.pct / 100, "original") : null;
+      return c == null ? `of original · ${priceTxt(b)}` : c.unknown ? "original not known" : c.over ? `only ${qty(Math.abs(pos.qty))} left`
+        : c.closes ? `all ${qty(c.n)} · closes` : `${qty(c.n)} of ${qty(pos.original_qty)} · ${priceTxt(b)}`;
+    }
     if (b.kind === "entry")
       return [priceTxt(b), b.stop_mode === "none" ? null : b.stop_mode === "box" ? "box" : cents(b.stop_cents) + " stop",
               b.stop_mode !== "none" && b.stop_type === "autobe" ? "A-B/E" : null,
@@ -228,7 +234,7 @@
   // The key sits on the summary line, right side, so a long one (Ctrl+Shift+1) never covers the name.
   // On a tile the key is short (^ Ctrl, ⇧ Shift, Alt): "^⇧1" instead of "Ctrl+Shift+1"; the full name is its tooltip.
   const keyShort = k => keyName(k).replace("Ctrl+", "^").replace("Shift+", "⇧").replace("Alt+", "Alt ");
-  const tileInner = b => `<small>${b.key ? `<kbd title="${esc(keyName(b.key))}">${esc(keyShort(b.key))}</kbd>` : ""}<span class="pd-d">${esc(desc(b))}${b.kind === "entry" && b.stop_mode === "none" ? " · " : ""}</span>${b.kind === "entry" && b.stop_mode === "none" ? `<span class="ns">NO STOP</span>` : ""}</small>`;
+  const tileInner = (b, pos) => `<small>${b.key ? `<kbd title="${esc(keyName(b.key))}">${esc(keyShort(b.key))}</kbd>` : ""}<span class="pd-d">${esc(desc(b, pos))}${b.kind === "entry" && b.stop_mode === "none" ? " · " : ""}</span>${b.kind === "entry" && b.stop_mode === "none" ? `<span class="ns">NO STOP</span>` : ""}</small>`;
 
   async function loadLayout() {
     if (P.loading) return;
@@ -306,7 +312,8 @@
     }
     if (!pos) return `<button type="button" class="btn ${cls}" disabled title="Click a trade above first">${esc(b.label)}${tileInner(b)}</button>`;
     const sym = pos.symbol, base = {symbol: sym, pick: 1};
-    const [act, data] = {partial: ["partial", {...base, ...(b.part === "shares" ? {shares: b.shares} : {pct: b.pct / 100}), mode: b.price, offset: b.offset || 0}], be: ["be", base],
+    const orig = isOrig(b) ? partCalc(pos, b.pct / 100, "original") : null;     // off when unknown or more than is left
+    const [act, data] = {partial: ["partial", {...base, ...(b.part === "shares" ? {shares: b.shares} : orig ? partData(sym, b.pct / 100, "original", orig) : {pct: b.pct / 100}), mode: b.price, offset: b.offset || 0}], be: ["be", base],
       target: ["target", {...base, r: b.r}], trail: ["trail", {...base, unit: "R", value: b.r, basis: "MARK"}],
       cancel: ["symcancel", base], close: ["close", base],
       // Add at Bid+ or Ask-: the inside price on the side of the add (Bid+ adding to a long, Ask- to a short).
@@ -320,7 +327,7 @@
     const whole = b.action === "partial" && b.part === "shares" && b.shares >= Math.abs(pos.qty);
     // Cancel orders says how many working orders the symbol has, like the main page, and is off at none.
     const nOrd = b.action === "cancel" ? (lastState?.orders || []).filter(o => o.symbol === sym).length : null;
-    return actionBtn(`pad-${b.id}:${sym}`, nOrd == null ? b.label : `${b.label} (${nOrd})`, act, data, "", noR || stockOnly || whole || unarmed || nOrd === 0, cls, tileInner(b));
+    return actionBtn(`pad-${b.id}:${sym}`, nOrd == null ? b.label : `${b.label} (${nOrd})`, act, data, "", noR || stockOnly || whole || unarmed || nOrd === 0 || (orig && (orig.n < 1 || orig.over)), cls, tileInner(b, pos));
   }
   // ---- Matrix view: rows of five entry keys, each row named at its left --------------------------------
   const ROW = 5;
@@ -767,8 +774,8 @@
         + w("key") + tok(b, "key", keyName(b.key), "k");
     }
     const a = b.action;
-    return tok(b, "action", {partial: `Partial ${partTxt(b)}`, be: "Stop to B/E", target: `Target ${b.r}R`, trail: `Trail ${b.r}R`, cancel: "Cancel orders", close: "Close", add: `Add ${b.shares} shares`}[a])
-      + (a === "partial" ? w("of the picked trade at") + tok(b, "price", priceTxt(b))
+    return tok(b, "action", {partial: `Partial ${b.part === "shares" ? partTxt(b) : b.pct + "%"}`, be: "Stop to B/E", target: `Target ${b.r}R`, trail: `Trail ${b.r}R`, cancel: "Cancel orders", close: "Close", add: `Add ${b.shares} shares`}[a])
+      + (a === "partial" ? (b.part === "shares" ? "" : tok(b, "of", b.of === "original" ? "of the original" : "of what is left")) + w("on the picked trade at") + tok(b, "price", priceTxt(b))
          : a === "add" ? w("to the picked trade at") + tok(b, "price", INSIDE.includes(b.price) ? "Bid+ long / Ask- short" : priceTxt(b)) + w("keep") + tok(b, "keep", b.keep === "risk" ? "$ risk" : "stop")
          : w("on the picked trade")) + w("key") + tok(b, "key", keyName(b.key), "k");
   }
@@ -797,6 +804,8 @@
       + (b.action === "partial" ? opt("part", "pct", "%", b.part || "pct") + opt("part", "shares", "Shares", b.part || "pct")
           + (b.part === "shares" ? numIn("shares", b.shares) : numIn("pct", b.pct))
           + `<em>${b.part === "shares" ? "A fixed share count. If it is the whole position or more, nothing is sent: use Close." : "A percent of the picked trade, 1 to 99."}</em>` : b.action === "target" || b.action === "trail" ? `<span class="pd-w">R</span>` + numIn("r", b.r) : "");
+    if (f === "of") return opt("of", "left", "What is left", b.of || "left") + opt("of", "original", "The original", b.of || "left")
+      + `<em>The original is the largest size held in the trade. When that percent is exactly what is left, the button says "closes" and closes the trade; when it is more, the button is off.</em>`;
     if (f === "key") return `<em><b>${P.capture === b.id ? "Press the key now" : "Key: " + esc(keyName(b.key))}</b>. Letters, digits and F1 to F10 (not F5), alone or with Shift, Ctrl or Alt (Shift may join Ctrl or Alt; never Ctrl with Alt). Fn cannot be read. Backspace clears, Esc cancels. A key another button uses moves here. Enter and Space cannot be used.</em>`;
     return "";
   }
@@ -954,6 +963,7 @@
   // ---- hook into the page's render ----------------------------------------------------------------------
   const base = render;
   render = function (st) {
+    if (renderHeld()) return;
     base(st);
     const rev = st?.ui?.prefs_rev;
     if (P.layout && rev !== undefined && rev !== P.prefsRev && !P.edit) { P.prefsRev = rev; loadLayout(); }
