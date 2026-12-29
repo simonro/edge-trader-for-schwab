@@ -1836,6 +1836,7 @@ function showName(q) {
 }
 // ---- Option mode: underlying -> expiry -> calls / puts -> strike ----
 function showOptName() {
+  if (!isOpt()) return;      // the chain's age timer and a late chain answer keep calling: the stock ticket's name line is not theirs
   const c = T.chain, el = $("t-name"), sel = $("t-optsel"), p = T.plan && T.plan.ok ? T.plan : null;
   el.innerHTML = c && c.underlying === T.und ? `<b>${esc(c.underlying_name || c.underlying)}</b> · <span class="num" style="color:var(--text)">${px(c.underlying_price)}</span>` : "";
   sel.innerHTML = (T.chainStale ? `<span class="amb">Strike prices not updated for ${T.chainStale} s.</span> ` : "")
@@ -2086,6 +2087,7 @@ $("t-chain").addEventListener("click", e => {
 function lookupSymbol() {
   clearTimeout(lookupTimer);
   if (isOpt()) { lookupTimer = setTimeout(loadExpirations, 400); return; }
+  lookupSeq++;               // an answer still on its way is for the last symbol
   const sym = $("t-sym").value.trim().toUpperCase();
   if (!sym) { showName(null); return; }
   lookupTimer = setTimeout(async () => {
@@ -2382,6 +2384,7 @@ $("t-t1r").addEventListener("click", e => { const b = e.target.closest("button")
       delete $("t-chain").dataset.scrolled;
       renderExps(); renderChain(); showOptName();
     }
+    if (!isOpt() && sym !== T.lastSym) showName(null);      // nor its name and price, even if the lookup fails
     T.lastSym = sym;
     lookupSymbol();
   }

@@ -2409,6 +2409,32 @@ def test_page_scripts_parse():
         assert r.returncode == 0, r.stderr[:400]
 
 
+def test_stock_ticket_never_shows_the_option_chains_name():
+    """Option GEMI, back to Stock, type SPY: 15 s later the old chain's age timer wrote GEMI's name and price
+    over SPY's (user report, 2026-12-29). In Stock mode the option side leaves the name line alone."""
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = (Path(__file__).resolve().parent.parent / "companion" / "static" / "index.html").read_text(encoding="utf-8")
+    fn = re.search(r"^function showOptName\(\) \{.*?^\}", html, re.S | re.M).group(0)
+    js = """
+const els = {"t-name": {innerHTML: "SPY"}, "t-optsel": {innerHTML: ""}}, $ = id => els[id];
+const esc = x => x, px = x => x, optPayoff = () => "", chainN = () => "20";
+let opt = false;
+const isOpt = () => opt;
+const T = {und: "GEMI", chain: {underlying: "GEMI", underlying_name: "GEMINI", underlying_price: 1.74, rows: []}, chainStale: 16, opt: null};
+""" + fn + """
+showOptName(); console.log(els["t-name"].innerHTML);
+opt = true; showOptName(); console.log(els["t-name"].innerHTML.includes("GEMINI"));
+"""
+    r = subprocess.run([node, "-e", js], capture_output=True, text=True, encoding="utf-8")
+    assert r.stdout.split() == ["SPY", "true"], r.stderr[:400]
+
+
 # ---- Today's tickets lists every entry of the day, not only the companion's own tickets --------------
 
 def _now_utc(minutes=0):
