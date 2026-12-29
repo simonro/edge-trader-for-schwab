@@ -206,6 +206,12 @@ def icon_png():
                         headers={"Cache-Control": "max-age=86400"})
 
 
+@app.get("/brand.png", include_in_schema=False)
+def brand_png():
+    return FileResponse(ICON.with_name("tape-to-edge-mark.png"), media_type="image/png",
+                        headers={"Cache-Control": "max-age=86400"})
+
+
 # Shared by the main page and the floating windows (they run in different browsers, so
 # localStorage is not shared): the selected position and the UI preferences (partial mode, offsets).
 UI = {"sel": None, "sel_seq": 0, "prefs_rev": 0}

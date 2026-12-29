@@ -2615,3 +2615,10 @@ def test_a_ticket_on_a_held_option_is_not_sent_to_add_shares(trader):
     trader._client = Broker([stop], position=(OPT, 5.0, "OPTION"))
     why = trader._held_with_exits(OPT, [], set())
     assert "Use Cancel orders" in why and "Add shares" not in why
+
+
+def test_the_brand_mark_is_served():
+    from fastapi.testclient import TestClient
+    from companion.app import app
+    r = TestClient(app, base_url="http://127.0.0.1:8770").get("/brand.png")
+    assert r.status_code == 200 and r.content.startswith(b"\x89PNG")

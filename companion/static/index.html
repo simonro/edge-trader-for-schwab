@@ -130,6 +130,8 @@
   header.h2 .act { display: flex; align-items: center; gap: 8px; height: 50px; padding: 0 14px; background: var(--panel2);
     border-bottom: 1px solid var(--line); white-space: nowrap; }
   header.h2 .act h1 { margin-right: 6px; }
+  .brandby { margin-left: 8px; font-size: 12px; font-weight: 500; color: var(--muted); }
+  #brand { display: none; }
   /* Toggles: a pill with its own small switch, so on/off reads without the words. */
   header.h2 .act .voice { height: 30px; padding: 0 13px 0 10px; border-radius: 15px; border: 1px solid var(--line); background: #121820;
     color: var(--text); font-size: 12px; font-weight: 600; text-decoration: none; display: inline-flex; align-items: center; gap: 7px; }
@@ -429,6 +431,8 @@
 </head>
 <body>
 <header class="h2">
+  <!-- One screen has no action-row title: this names the app there. Cockpit shows the mark in its title. -->
+  <div class="brand only-main" id="brand"><img src="/brand.png" alt=""><span><b>Edge Trader</b><small>by Tape to Edge</small></span></div>
   <!-- Status rail: read-only state (Login is the one button: it opens the sign-in window). -->
   <div class="hrow rail" id="rail">
     <span class="health" id="health" title="Connection: browser to companion server to Schwab">CONNECTING</span>
@@ -442,7 +446,7 @@
   </div>
   <!-- Action row: only things you press. -->
   <div class="hrow act" id="one-act">
-    <h1>Edge Trader <span style="font-weight:500;color:var(--muted)">for Schwab</span></h1>
+    <h1><img class="only-main" src="/brand.png" alt="" style="height:26px;vertical-align:middle;margin-right:8px">Edge Trader <span style="font-weight:500;color:var(--muted)">for Schwab</span><small class="only-main brandby">by Tape to Edge</small></h1>
     <span class="seg only-main" id="layout-seg" title="How the main page is laid out. Remembered in this browser; orders work the same in both."><button type="button" data-layout="cockpit">Cockpit</button><button type="button" data-layout="one">One screen</button></span>
     <button type="button" class="armchip armsw" id="arm-chip" title="Entries need arming; position actions do not">Entries disarmed</button>
     <span class="sp"></span>

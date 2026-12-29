@@ -387,3 +387,8 @@ body.one .one-head .sub b { font-weight: 600; color: var(--text); }
 body.one #workcol:has(.one-other) > #jr-pos { display: none; } body.one .one-other .btn { display: inline-flex; align-items: center; cursor: pointer; } .one-other .btn i { font-style: normal; }
 body.one #workspace.autosel .one-other { background: none; } body.one #workspace.autosel .one-other::before { content: none; }
 body.one .one-other .warnline { flex-basis: 100%; margin: 0; }
+/* the app's name and the Tape to Edge mark, first in One screen's header (Simon picked mockup B, 2026-12-29) */
+body.one #brand { display: flex; align-items: center; gap: 9px; margin-right: 10px; line-height: 1.2; white-space: nowrap; }
+body.one #brand img { height: 38px; } body.one #brand b { display: block; font-size: 16px; color: var(--text); } body.one #brand small { color: var(--muted); font-size: 12px; }
+@media (max-width: 1850px) { body.one #brand span { display: none; } body.one #brand { margin-right: 0; } }
+@media (max-width: 1540px) { .layout-cockpit .brandby { display: none; } }

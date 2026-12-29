@@ -32,7 +32,7 @@ def main():
     OUT.mkdir(exist_ok=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page(viewport={"width": 1680, "height": 1080}, device_scale_factor=2)
+        page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=2)
         page.goto(BASE, wait_until="load")
         page.wait_for_selector(".li[data-sel='NVDA']", timeout=20000)
         page.wait_for_timeout(2000)
@@ -51,7 +51,7 @@ def main():
         # The bar and the Stop / Target / Partial / Add cards of the selected position (NVDA)
         page.locator("#workspace .cw-body").screenshot(path=str(OUT / "screenshot-workbench.png"))
         # The other layout, Cockpit, in its own browser context
-        c = browser.new_page(viewport={"width": 1680, "height": 1080}, device_scale_factor=2)
+        c = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=2)
         c.add_init_script("try { localStorage.setItem('layoutOne', '0') } catch (e) {}")
         c.goto(BASE, wait_until="load")
         c.wait_for_selector(".li[data-sel='NVDA']", timeout=20000)
