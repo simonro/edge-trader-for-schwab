@@ -245,7 +245,7 @@ window.EdgeChart = (() => {
         autoscaleInfoProvider: original => {
           const res = original(), r = res && res.priceRange;
           if (!r || !hooks.fitLines || !hooks.fitLines(C) || !C.orders) return res;
-          const lines = C.orders.map(o => o.price).concat([...(C.marks || new Map()).values()].filter(m => m.fit).map(m => m.price));
+          const lines = C.orders.filter(o => o.kind !== "maxloss").map(o => o.price).concat([...(C.marks || new Map()).values()].filter(m => m.fit).map(m => m.price));
           const span = Math.max(r.maxValue - r.minValue, r.maxValue * 0.001);
           let lo = r.minValue, hi = r.maxValue;
           for (const v of lines.sort((a, b) => Math.abs(a - (lo + hi) / 2) - Math.abs(b - (lo + hi) / 2)))
@@ -400,6 +400,11 @@ window.EdgeChart = (() => {
       const want = !p ? [] : [
         {kind: "entry", title: "Entry", price: p.r ? p.r.entry : p.avg_price, color: C.pal.entry, drag: false},
         {kind: "stop", title: "Stop", price: p.stop_price, color: rgb(C.pal.down), drag: can},
+        // Dotted and labeled "(app)": an app-watched cap never looks like a Schwab order.
+        ...(p.max_loss && p.max_loss.trigger != null && ["ARMED", "PAUSED", "SENDING"].includes(p.max_loss.state)
+          ? [{kind: "maxloss", title: p.max_loss.state === "PAUSED" ? "Max loss (paused)" : "Max loss (app)",
+              price: p.max_loss.trigger, color: p.max_loss.state === "PAUSED" ? "#d6a52b" : "#ff4d6d", drag: false, lineStyle: 1}]
+          : []),
         ...tg.map((t, i) => ({kind: "target", title: `Target${tg.length > 1 ? " " + (i + 1) : ""}`, price: t.price, color: rgb(C.pal.up),
                               drag: can && tg.length === 1, qty: t.qty}))].filter(x => x.price != null && isFinite(x.price));
       // What the line is worth ("-$219.60 -1.00R"), when the page wants it on the chart.
@@ -409,7 +414,7 @@ window.EdgeChart = (() => {
       if (!C.ready || key === C.orderKey) return;
       for (const o of C.orders) C.candle.removePriceLine(o.line);
       C.orders = want.map(o => ({...o, price: Number(o.price), line: C.candle.createPriceLine({price: Number(o.price), color: o.color,
-        lineWidth: o.drag ? 2 : 1, lineStyle: 2, axisLabelVisible: true, title: (o.drag ? `${o.title} (drag)` : o.title) + (o.note ? `  ${o.note}` : "")})}));
+        lineWidth: o.drag ? 2 : 1, lineStyle: o.lineStyle ?? 2, axisLabelVisible: true, title: (o.drag ? `${o.title} (drag)` : o.title) + (o.note ? `  ${o.note}` : "")})}));
       C.orderKey = key;
     }
     // Prices the page marks on this chart (the Pad's stop box, the ticket's, a price on its way there).

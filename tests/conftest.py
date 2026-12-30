@@ -40,3 +40,4 @@ def _no_real_account_choice(tmp_path, monkeypatch):
     from companion import schwab
     monkeypatch.setattr(schwab, "_choice_file", lambda: tmp_path / "account_choice.json")
     monkeypatch.setenv("EDGE_ACCOUNT_TOKEN_OPTIONAL", "1")
+    monkeypatch.delenv("MAX_TRADE_LOSS", raising=False)  # a developer's .env never arms max loss during tests

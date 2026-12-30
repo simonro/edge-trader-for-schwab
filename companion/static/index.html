@@ -439,6 +439,7 @@
     <div class="fresh" id="fresh"></div>
     <span class="pill" id="status">starting</span>
     <button type="button" class="pill only-main" id="acct" style="display:none" title="Active Schwab account: click to switch"></button><div id="acct-menu" class="acct-menu" style="display:none"></div>
+    <span class="pill only-main" id="max-loss-pill" style="display:none"></span>
     <span class="sp"></span>
     <span class="pill" id="mkt-state"></span>
     <span class="rail-alerts only-main" id="rail-alerts"></span>
@@ -840,7 +841,7 @@ window.addEventListener("pywebviewready", async () => {
 let PREFS_REV = null, PREFS_LOADING = false;
 // Risk buttons: four amounts, editable with the gear, saved on the server (shared by all windows).
 let RISK_CHOICES = null, RISK_SHOWN = "";
-const moneyShort = v => "$" + (Number.isInteger(v) ? v : v.toFixed(2)).toLocaleString("en-US");
+const moneyShort = v => "$" + Number(v).toLocaleString("en-US", Number.isInteger(v) ? {} : {minimumFractionDigits: 2, maximumFractionDigits: 2});
 function renderRiskButtons(vals) {
   const key = vals.join(",");
   if (key === RISK_SHOWN) return;
@@ -948,6 +949,17 @@ document.addEventListener("click", async e => {
   if (rc) {
     await post("/api/position/resolve_close", {symbol: rc.dataset.resolveClose});
     POS_MSG[rc.dataset.resolveClose] = {cls: "ok", text: "Resolved. Close is available again."};
+    tick();
+    return;
+  }
+  const dm = e.target.closest("[data-dismiss-maxloss]");
+  if (dm) {
+    try {
+      const res = await post("/api/max_loss/dismiss", {key: dm.dataset.dismissMaxloss});
+      if (!res || !res.ok) alert("Could not dismiss max-loss alert" + (res && res.error ? `: ${res.error}` : " (try again)."));
+    } catch (err) {
+      alert("Could not dismiss max-loss alert (server error).");
+    }
     tick();
     return;
   }
@@ -1060,12 +1072,26 @@ function trailStartInfo(p, d) {
   return {start, off, looser, by: cur != null ? Math.abs(start - cur) : 0};
 }
 const unitTxt = d => d.unit === "R" ? `${d.value}R` : d.unit === "%" ? `${d.value}%` : `$${Number(d.value).toFixed(2)}`;
+function mlLabel(ml, cap = false) {
+  if (!ml) return null;
+  const s = ml.state, trig = ml.trigger != null ? `-${moneyShort(ml.limit)} @ ${px(ml.trigger)}` : "";
+  const txt = s === "SENDING" ? "closing on max loss"
+    : s === "ARMED" ? (trig ? `max loss ${trig}` : "")
+    : s === "PAUSED" ? `max loss paused${ml.detail ? ` (${ml.detail})` : ""}${trig ? ` · ${trig}` : ""}`
+    : s === "DISMISSED" ? "max loss off (dismissed)"
+    : `max loss ${String(s || "").toLowerCase()}`;
+  if (!txt) return null;
+  const cls = ["CHECK", "FAILED", "SKIPPED"].includes(s) ? "neg" : ["SENDING", "PAUSED"].includes(s) ? "amb" : "";
+  return {text: cap ? txt[0].toUpperCase() + txt.slice(1) : txt, cls};
+}
 function stopRow(p, sym, noR) {
+  const mlL = mlLabel(p.max_loss);
+  const mlHtml = mlL ? `<br><span class="${mlL.cls}" title="${esc(p.max_loss.detail || "")}">${esc(mlL.text)}</span>` : "";
   const tr = p.trail;
   if (tr) {
     const dist = tr.link === "PERCENT" ? `${tr.offset}%` : `$${Number(tr.offset).toFixed(2)}`;
     const lvl = tr.level != null ? `${tr.estimated ? "~" : ""}${px(tr.level)}` : "?";
-    return `<div class="arow trailing"><div class="al">Stop<small>trailing · ${qty(p.stop_qty || 0)}/${qty(p.qty)}</small></div>
+    return `<div class="arow trailing"><div class="al">Stop<small>trailing · ${qty(p.stop_qty || 0)}/${qty(p.qty)}${mlHtml}</small></div>
       <div class="ctl"><span class="tbadge">TRAILING ${esc(dist)} · ${esc((tr.basis || "mark").toLowerCase())}</span>
         <span class="num">${lvl}</span><span class="mut" style="font-size:11.5px">${tr.estimated ? `est. from best ${px(tr.best)}` : "Schwab"}</span>
         <span class="gap"></span>
@@ -1083,7 +1109,7 @@ function stopRow(p, sym, noR) {
     : ab.state === "SENDING" ? "auto B/E sending" : ab.state === "DONE" ? "auto B/E done" : `auto B/E ${ab.state.toLowerCase()}, see log`;
   const rr = p.rest_rebuild, rrTxt = !rr ? "" : rr.state === "PENDING" ? `stop ${rr.stop}${rr.target ? ` + target ${rr.target}` : ""} comes back when the limit fills`
     : rr.state === "SENDING" ? "putting the stop back" : "";
-  return `<div class="arow"><div class="al">Stop<small>${p.stop_price != null ? `${px(p.stop_price)} · ${qty(p.stop_qty || 0)}/${qty(p.qty)}` : "none seen"}${abTxt ? `<br><span class="${ab.state === "FAILED" ? "neg" : ab.state === "PENDING" ? "amb" : ""}">${esc(abTxt)}</span>` : ""}${rrTxt ? `<br><span class="amb">${esc(rrTxt)}</span>` : ""}</small></div>
+  return `<div class="arow"><div class="al">Stop<small>${p.stop_price != null ? `${px(p.stop_price)} · ${qty(p.stop_qty || 0)}/${qty(p.qty)}` : "none seen"}${abTxt ? `<br><span class="${ab.state === "FAILED" ? "neg" : ab.state === "PENDING" ? "amb" : ""}">${esc(abTxt)}</span>` : ""}${rrTxt ? `<br><span class="amb">${esc(rrTxt)}</span>` : ""}${mlHtml}</small></div>
     <div class="ctl">${actionBtn(`be:${sym}`, "Stop to B/E", "be", {symbol: sym}, "", false, "act")}
       ${actionBtn(`trl1:${sym}`, "Trail 1R", "trail", {symbol: sym, unit: "R", value: 1, basis: "MARK"}, "", noR, "act")}
       ${actionBtn(`trl05:${sym}`, "Trail 0.5R", "trail", {symbol: sym, unit: "R", value: 0.5, basis: "MARK"}, "", noR, "act")}
@@ -2266,6 +2292,32 @@ function renderTrading(st) {
   $("arm-chip").innerHTML = T.armed ? `<span class="k"></span>Entries armed <small>until the close</small>`
                                     : `<span class="k"></span>Entries off <small>click to arm</small>`;
   $("arm-chip").className = "armchip armsw" + (T.armed ? " on" : "");
+  const ml = $("max-loss-pill");
+  if (ml) {
+    if (t.max_trade_loss_error) {
+      ml.style.display = "";
+      ml.className = "pill only-main bad";
+      ml.textContent = "Max loss invalid";
+      ml.title = t.max_trade_loss_error;
+    } else if (t.max_trade_loss > 0) {
+      const bad = (t.max_loss_checks || []).length > 0 || (t.max_loss_checks_hidden || 0) > 0
+        || (st.positions || []).some(p => p.max_loss && ["CHECK", "FAILED", "SKIPPED"].includes(p.max_loss.state));
+      const pausedList = (st.positions || []).filter(p => p.max_loss && p.max_loss.state === "PAUSED");
+      const anyPaused = !!t.max_loss_paused || pausedList.length > 0;
+      ml.style.display = "";
+      ml.className = "pill only-main" + (bad ? " bad" : anyPaused ? " warn" : "");
+      ml.textContent = bad ? `Max loss ${moneyShort(t.max_trade_loss)} · check`
+        : t.max_loss_paused ? `Max loss ${moneyShort(t.max_trade_loss)} · paused`
+        : pausedList.length ? `Max loss ${moneyShort(t.max_trade_loss)} · ${pausedList.length} paused`
+        : `Max loss ${moneyShort(t.max_trade_loss)}`;
+      ml.title = bad ? "Max loss guard needs attention — see the attention bar"
+        : t.max_loss_paused ? `Max loss guard paused: ${t.max_loss_paused}`
+        : pausedList.length ? `Max loss paused on ${pausedList.map(p => `${p.symbol} (${p.max_loss.detail || "paused"})`).join(", ")}`
+        : "Auto-closes any open intraday stock/ETF position if its real-time unrealized loss hits this cap (MAX_TRADE_LOSS in .env)";
+    } else {
+      ml.style.display = "none";
+    }
+  }
   renderRiskButtons(RISK_CHOICES || t.risk_choices || [250, 375, 500, 750]);
   const rows = st.brackets || [];
   if (!rows.length) { $("tickets-n").textContent = ""; $("t-brackets").innerHTML = `<div class="empty">No entries today.</div>`; renderTicket(); return; }
@@ -2637,7 +2689,7 @@ document.addEventListener("click", async e => {
   return acctSend("/api/account/switch", {id: b.dataset.acctId}, label);
 });
 
-const TV = {pos: null, closed: null, acctAt: null, flat: {}, said: {}, stuck: new Set()};
+const TV = {pos: null, closed: null, acctAt: null, flat: {}, said: {}, stuck: new Set(), ml: null};
 function sayName(p) {
   if (p.asset_type === "OPTION") {
     const m = /([\d.]+)([CP])$/.exec(p.display || "");
@@ -2657,6 +2709,19 @@ function announceTrades(st) {
     TV.stuck.add(x.order_id);
     msgs.push(`${x.symbol} entry partly filled, ${qty(x.filled)} of ${qty(x.qty)}. The stop is not live. Protect fill.`);
   }
+  // Max-loss close triggers and failures: seeded on page load so refresh stays quiet.
+  const mlNow = [];
+  for (const c of st.trading?.max_loss_checks || []) mlNow.push([`${c.key}|CHECK`, `${spell(c.symbol)} max loss close needs check in thinkorswim.`]);
+  for (const d of st.trading?.max_loss_done || []) mlNow.push([`${d.key}|DONE`, `${spell(d.symbol)} closed at market on max loss.`]);
+  for (const p of st.positions || []) {
+    const m = p.max_loss;
+    if (!m || !m.key) continue;
+    if (m.state === "CHECK") mlNow.push([`${m.key}|CHECK`, `${sayName(p)} max loss close needs check in thinkorswim.`]);
+    else if (m.state === "FAILED" || m.state === "SKIPPED")
+      mlNow.push([`${m.key}|${m.state}`, `${sayName(p)} max loss hit, close did not complete. Check thinkorswim.`]);
+  }
+  if (TV.ml === null) TV.ml = new Set(mlNow.map(([k]) => k));
+  else for (const [k, text] of mlNow) if (!TV.ml.has(k)) { TV.ml.add(k); msgs.push(text); }
   const closedKeys = new Set((st.closed || []).map(t => `${t.symbol}|${t.opened}|${t.closed}`));
   // Closed trades: only once the fill history is complete, or the first full load would read out
   // every trade of the day.

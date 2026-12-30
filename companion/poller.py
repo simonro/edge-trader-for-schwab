@@ -123,6 +123,7 @@ class Poller:
         # Every order id ever seen finished. Schwab's WORKING sweep can return a frozen
         # stand-alone copy of an order that actually filled inside an OCO.
         self.terminal: set[int] = terminal_ids(self.store.all_orders())
+        self._recent_filled_orders: dict[int, tuple[float, dict]] = {}  # oid -> (seen_mono, order) for 60s
         self.history_complete = False
         self.fresh: dict[str, dict] = {k: {"ok_at": None, "error": None, "interval": v}
                                        for k, v in INTERVALS.items()}
@@ -434,7 +435,7 @@ class Poller:
     def _follow(self, order_ids: list[int]) -> None:
         """Orders that left the working set: fetch their final state, and keep the ones still working (a
         filled entry whose stop or target still works counts as working)."""
-        from .trading import _has_open
+        from .trading import _has_open, _nodes
         for oid in order_ids:
             self.followed_at[oid] = time.monotonic()
             data = self._call("order_details", lambda o=oid: self.client.order_details(self.account_hash, o))
@@ -449,6 +450,8 @@ class Poller:
                     self.orders_followed[oid] = data
                 else:
                     self.orders_followed.pop(oid, None)
+                    if any(n.get("status") == "FILLED" or float(n.get("filledQuantity") or 0) > 0 for n in _nodes([data])):
+                        self._recent_filled_orders[oid] = (time.monotonic(), data)
                 continue
             self.follow_fails[oid] = self.follow_fails.get(oid, 0) + 1
             # "No such order" (404, or 400 for an id of another account), every time, for minutes: let it go.
@@ -629,6 +632,7 @@ class Poller:
             self._add_r_and_log(st, today, txns)
             self._auto_be(st)
             self._rest_rebuild(st)
+            self._max_loss(st)
         self._trail_estimates(st)
         if self.watch is not None:
             try:
@@ -785,6 +789,60 @@ class Poller:
                                          "detail": r["detail"], "order_id": r["order_id"]}
         except Exception:
             log.exception("rest rebuild check failed")
+
+    def _max_loss(self, st: dict) -> None:
+        """Evaluate intraday stock/ETF MAX_TRADE_LOSS and start one-shot close threads."""
+        from .max_loss import RECENT_FILL_MS, configured_limit, recent_filled_equity_symbols, today_et
+        from .trading import _nodes, market_open
+        try:
+            mono_now = time.monotonic()
+            for oid, (seen_at, _) in list(self._recent_filled_orders.items()):
+                if mono_now - seen_at > RECENT_FILL_MS / 1000.0:
+                    self._recent_filled_orders.pop(oid, None)
+            limit = configured_limit()
+            if limit is None:
+                if st.get("trading") is not None:
+                    st["trading"]["max_loss_paused"] = None
+                self.trader.max_loss.clear_breach()
+                return
+            day = today_et()
+            global_pause: str | None = None
+            if not market_open():
+                global_pause = "market closed"
+            elif self.cooldown_left() > 0:
+                global_pause = "Schwab 429 pause"
+            elif not self._fresh("quotes"):
+                global_pause = "quotes stale"
+            elif not self._fresh("account"):
+                global_pause = "account data stale"
+            elif not self._orders_fresh():
+                global_pause = "order data stale"
+            elif not self._fresh("transactions"):
+                global_pause = "fill history stale"
+            if st.get("trading") is not None:
+                st["trading"]["max_loss_paused"] = global_pause
+            if global_pause:
+                self.trader.max_loss.clear_breach()
+            now_ms = time.time() * 1000
+            snap_by_id = {o["orderId"]: o for o in self.order_snapshot() if o.get("orderId") is not None}
+            recent_items = list(self._recent_filled_orders.items())
+            for oid, (_, o) in recent_items:
+                cur = snap_by_id.get(oid)
+                if cur is None or any(n.get("status") not in TERMINAL for n in _nodes([cur])):
+                    snap_by_id[oid] = o
+            extra_pending = recent_filled_equity_symbols([o for _, (_, o) in recent_items], now_ms)
+            orders_for_ml = list(snap_by_id.values())
+            unres = set((st.get("trading") or {}).get("unresolved") or ())
+            triggered = self.trader.max_loss.evaluate(
+                st, limit, day, global_pause=global_pause, quotes=self.quotes,
+                now_ms=now_ms, unresolved=unres, pending_syms=extra_pending)
+            for tkey, sym, side in triggered:
+                threading.Thread(
+                    target=self.trader.auto_max_loss, name=f"max-loss-{sym}", daemon=True,
+                    args=(tkey, sym, side, orders_for_ml, set(self.terminal)),
+                ).start()
+        except Exception:
+            log.exception("max loss check failed")
 
     def _add_r_and_log(self, st: dict, orders_today: list[dict], txns: list[dict]) -> None:
         """Live R on each position (frozen basis from the companion ticket) and a per-symbol

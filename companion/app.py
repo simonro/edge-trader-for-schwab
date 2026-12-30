@@ -48,9 +48,13 @@ class DemoPoller:
 
     def snapshot(self) -> dict:
         from .demo import demo_state
+        from .max_loss import configured_limit, today_et
         st = demo_state()
         if self.trader is not None:
-            st["trading"] = {**self.trader.status(), "market_open": True}
+            lim = configured_limit()
+            st["trading"] = {**self.trader.status(), "market_open": True, "max_loss_paused": "demo mode" if lim else None}
+            if lim is not None:
+                self.trader.max_loss.evaluate(st, lim, today_et(), global_pause="demo mode")
         return st
 
     def start(self): pass
@@ -122,7 +126,7 @@ async def only_local_host(request: Request, call_next):
     if DEMO and request.method == "POST" and (request.url.path.startswith("/api/position/")
                                               or request.url.path in ("/api/ticket/submit", "/api/ticket/cancel",
                                                                       "/api/ticket/cancel_entries", "/api/ticket/arm", "/api/ticket/protect",
-                                                                      "/api/ticket/preview")):
+                                                                      "/api/ticket/preview", "/api/max_loss/dismiss")):
         return JSONResponse({"ok": False, "error": "Demo mode: no orders and no Schwab calls."})
     return await call_next(request)
 
@@ -278,10 +282,18 @@ def _switch(body: dict, clear: bool = False) -> dict:
     handed = False
     try:
         busy, waiting = poller.store.pending_duties()
-        busy += [f"{s}: close / partial / add with no final answer yet" for s in trader.unresolved_symbols()]
+        unres = trader.unresolved_symbols()
+        busy += [f"{s}: close / partial / add with no final answer yet" for s in unres]
+        busy += [f"{c['symbol']}: max-loss close needs check" for c in trader.max_loss.alerts(set(unres))]
         if busy:
             return {"ok": False, "error": "Not now, the app is in the middle of this for the current account: "
                     + "; ".join(busy) + ". Nothing changed."}
+        from .max_loss import configured_limit, fmt_dollars
+        lim = configured_limit()
+        if lim:
+            for p in (poller.snapshot().get("positions") or []):
+                if (p.get("max_loss") or {}).get("state") in ("ARMED", "PAUSED"):
+                    waiting.append(f"{p['symbol']}: max-loss guard ({fmt_dollars(lim)})")
         if waiting and not body.get("confirm_pending"):
             return {"ok": False, "needs_confirm": True, "pending": waiting,
                     "error": "While the app runs on the other account, it stops doing this for the current one: "
@@ -860,6 +872,14 @@ async def position_resolve_close(request: Request):
     _guard(request)
     trader.resolve_close(str((await request.json()).get("symbol") or ""))
     return {"ok": True}
+
+
+@app.post("/api/max_loss/dismiss")
+async def max_loss_dismiss(request: Request):
+    _guard(request)
+    key = str((await request.json()).get("key") or "")
+    ok = await run_in_threadpool(trader.max_loss.dismiss, key)
+    return {"ok": ok}
 
 
 @app.post("/api/ticket/arm")

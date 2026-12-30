@@ -216,6 +216,7 @@ class Store:
         q = [("select symbol, state from rest_rebuild where state in ('PENDING','SENDING')",
               "stop put back when its Keep working limit fills"),
              ("select symbol, state from auto_be where state in ('PENDING','SENDING')", "Auto B/E at +1R"),
+             ("select symbol, state from max_loss where state = 'SENDING'", "max-loss close sending"),
              ("select s.underlying, case when t.fired_at is not null then 'SENDING' else 'PENDING' end from spread_stops t "
               "join spreads s on s.spread_id = t.spread_id where t.send = 1 and t.sent_at is null and s.state = 'OPEN'",
               "spread stop that sends when hit")]

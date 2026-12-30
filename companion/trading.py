@@ -2,8 +2,9 @@
 
 Safety that is engineering, not coaching:
 - Off until the user arms it in the dashboard (persisted). It never places orders on its own, with
-  one exception the user opts into per ticket: Auto B/E moves that ticket's stop to break-even
-  once, when the mark touches +1R (auto_breakeven, called by the poller).
+  two opt-in exceptions: Auto B/E moves a ticket's stop to break-even once at +1R (auto_breakeven),
+  and MAX_TRADE_LOSS (unset/0 = off in .env) closes an intraday stock/ETF once when real-time loss
+  hits the configured dollar cap (auto_max_loss).
 - Separate Schwab client that can only preview and place; it cannot cancel or replace.
 - Intent is written to SQLite BEFORE sending; a ticket id can be sent once (double clicks).
 - One submission at a time. A timeout or 5xx is UNKNOWN, never retried: new submissions wait
@@ -27,9 +28,12 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from . import schwab
 from .bracket import (EQUITY, INSIDE_MODES, MIN_STOP_TICKS, MODE_TXT, Plan, _to_tick, asset_of, bracket_order, fmt, inside_ok,
                       inside_price, plan, put_call, tick, ticks_for)
+from .max_loss import (MaxLoss, configured_limit, fmt_dollars, fresh_stock_quote,
+                       limit_config, opened_today, stock_open_pnl, today_et)
 from .orders import LIVE, TERMINAL, PendingOrder, pending_orders, stop_coverage, terminal_ids
 from .pnl import ET
 from .store import Store, now_iso
+from .view import position_held
 
 try:                      # optional feature (companion/spreads); the app runs without it
     from .spreads.spreads import SpreadBook
@@ -561,6 +565,7 @@ def quote_fields(sym: str, entry: dict) -> dict:
             "name": ref.get("description"), "exchange": ref.get("exchangeName"),
             "asset_type": asset, "underlying": underlying, "multiplier": ref.get("multiplier"),
             "is_penny": penny if isinstance(penny, bool) else None, "realtime": entry.get("realtime"),
+            "quote_time": q.get("quoteTime"),
             "deliverables": ref.get("deliverables"), "put_call": put_call(sym) if asset == "OPTION" else None,
             "expiration": (f"{ref['expirationYear']:04d}-{ref['expirationMonth']:02d}-{ref['expirationDay']:02d}"
                            if all(isinstance(ref.get(k), int) for k in ("expirationYear", "expirationMonth",
@@ -612,6 +617,7 @@ class Trader:
     on_request = None                  # set by the poller: counts order traffic in its limiter
     cooldown_left = None               # set by the poller: seconds left of a 429 pause
     _waited_for = 0.0                  # the 429 pause this trader already waited on
+
     def __init__(self, store: Store):
         self.rest_tries: dict[int, int] = {}     # rest rebuild order id -> waits (Schwab not caught up, a read failed)
         self.be_unread: dict[str, int] = {}      # ticket id -> Auto B/E tries that met an unreadable order
@@ -622,6 +628,7 @@ class Trader:
         self._send_lock = threading.Lock()
         self._quote_cache: dict[str, tuple[float, dict]] = {}
         self.spreads = SpreadBook(store) if SpreadBook else None
+        self.max_loss = MaxLoss(store)
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -1721,7 +1728,9 @@ class Trader:
 
     def resolve_close(self, symbol: str) -> None:
         """the user checked thinkorswim after an unclear close or partial; allow orders again."""
-        self.store.log_action("close", symbol.upper().strip(), None, "RESOLVED_MANUALLY", "resolved by the user")
+        sym = symbol.upper().strip()
+        self.store.log_action("close", sym, None, "RESOLVED_MANUALLY", "resolved by the user")
+        self.max_loss.resolve_checks(sym)
 
     def _guard_leg(self, symbol: str, qty: float, asset: str | None, positions: list[dict],
                    orders: list[dict], known_terminal: set[int]) -> dict | None:
@@ -1748,12 +1757,12 @@ class Trader:
         return {"ok": False, "symbol": symbol, "needs_confirm": True, "error": why + " Nothing was sent."}
 
     def _close_locked(self, symbol: str, orders: list[dict], known_terminal: set[int],
-                      confirm_leg: bool = False) -> dict:
+                      confirm_leg: bool = False, positions: list[dict] | None = None) -> dict:
         client = self._ensure()
         blocked = self._blocked(symbol, client, resting=False)   # Close takes a Keep working limit off too
         if blocked:
             return blocked
-        positions = self._positions(client)
+        positions = self._positions(client) if positions is None else positions
         qty, asset = self._position(client, symbol, positions)
         if abs(qty) < 1e-9:
             # Flat already: just make sure nothing is left working for the symbol.
@@ -3671,6 +3680,118 @@ class Trader:
         finally:
             self._send_lock.release()
 
+    def auto_max_loss(self, trigger_key: str, symbol: str, side: str,
+                      orders: list[dict], known_terminal: set[int]) -> dict:
+        """Like auto_breakeven: one-shot market close when an intraday stock's live unrealized loss hits
+        -MAX_TRADE_LOSS. Re-verifies market hours, fresh real-time quote, live position, and fresh
+        orders under _send_lock before calling _close_locked; keeps watching if nothing was sent."""
+        symbol = symbol.upper().strip()
+        long = side == "LONG"
+        ml = self.max_loss
+        if not market_open():
+            return ml.release(trigger_key, "market closed", count_failure=False)
+        if self.cooldown_left and self.cooldown_left() > 0:
+            return ml.release(trigger_key, "Schwab 429 pause")
+        if not self._send_lock.acquire(timeout=10):
+            return ml.release(trigger_key, "another order action was running")
+        sending = False
+        post_check = False
+        last_oid: int | None = None
+        try:
+            if not market_open():
+                return ml.release(trigger_key, "market closed", count_failure=False)
+            row = ml.get(trigger_key)
+            if not row or row["state"] != "SENDING":
+                return {"ok": False, "state": row["state"] if row else "MISSING"}
+            opened_ms = opened_today(row.get("opened"), today_et())
+            if opened_ms is None:
+                return ml.release(trigger_key, "open time not confirmed today", count_failure=False)
+            limit = configured_limit()
+            if not limit:
+                return ml.release(trigger_key, count_failure=False)
+            cap = fmt_dollars(limit)
+            client = self._ensure()
+            if self._blocked(symbol, client, resting=False):
+                return ml.release(trigger_key, "another order on this symbol is unclear")
+            # Quote BEFORE live position so _close_locked uses the exact checked position snapshot.
+            q = self.quote(symbol, max_age=0)
+            mark = fresh_stock_quote(q.get("mark"), q.get("bid"), q.get("ask"), q.get("quote_time"),
+                                     q.get("realtime"), time.time() * 1000, opened_ms)[0]
+            if mark is None:
+                return ml.release(trigger_key, "delayed or stale quote")
+            positions = self._positions(client)
+            raw = next((p for p in positions if (p.get("instrument") or {}).get("symbol") == symbol), None)
+            qty = (float(raw.get("longQuantity") or 0) - float(raw.get("shortQuantity") or 0)) if raw else 0.0
+            asset = asset_of(raw.get("instrument")) if raw else None
+            if abs(qty) < 1e-9 or (qty > 0) != long:
+                return ml.release(trigger_key, f"No {side.lower()} {symbol} position any more.",
+                                  count_failure=False)
+            if asset != EQUITY or position_held(raw, side, qty) != "INTRADAY":
+                return ml.finish(trigger_key, symbol, "SKIPPED",
+                                 f"{symbol} is not an intraday stock position. Max-loss guard is OFF for this trade.")
+            avg_price = float(raw.get("averagePrice") or 0)
+            if avg_price <= 0:
+                return ml.release(trigger_key, "missing averagePrice")
+            live_pnl = stock_open_pnl(side, abs(qty), avg_price, mark)
+            if live_pnl is None or live_pnl > -limit + 1e-9:
+                return ml.release(trigger_key, count_failure=False)
+            fresh = self._fresh_orders(client, orders, symbol, known=known_terminal)
+            hold = ml.holdoff_reason(fresh, symbol, side, opened_ms, time.time() * 1000)
+            if hold:
+                return ml.release(trigger_key, f"holding off ({hold})",
+                                  count_failure=False, state="HELD_OFF")
+            if not market_open():
+                return ml.release(trigger_key, "market closed", count_failure=False)
+            sending = True
+            res = self._close_locked(symbol, fresh, known_terminal, confirm_leg=False, positions=positions)
+            oid, detail = res.get("order_id"), res.get("error") or res.get("message") or "unknown error"
+            last_oid = oid
+            if res.get("ok"):
+                post_check = True
+                after_qty, _ = self._position(client, symbol)
+                for _ in range(6):
+                    if abs(after_qty) < 1e-9 or (after_qty > 0) != long:
+                        break
+                    if self.cooldown_left and self.cooldown_left() > 0:
+                        break
+                    time.sleep(0.4)
+                    after_qty, _ = self._position(client, symbol)
+                if abs(after_qty) > 1e-9:
+                    if (after_qty > 0) != long:
+                        after_side = "LONG" if after_qty > 0 else "SHORT"
+                        return ml.finish(trigger_key, symbol, "CHECK",
+                                         f"WARNING: max loss {cap} close flipped {symbol} to {after_side} "
+                                         f"{abs(after_qty):g}. Fix in thinkorswim now.", oid)
+                    return ml.finish(trigger_key, symbol, "CHECK",
+                                     f"Max loss {cap} close filled, but {abs(after_qty):g} {symbol} shares are "
+                                     "still open with no stop. Check thinkorswim.", oid)
+                return ml.finish(trigger_key, symbol, "DONE",
+                                 f"Max loss {cap} hit at {mark:g} ({live_pnl:,.2f}): {detail}", oid, ok=True)
+            msg = detail.rstrip(".") + "."
+            if res.get("needs_confirm"):
+                return ml.finish(trigger_key, symbol, "SKIPPED",
+                                 f"Max loss {cap} hit, nothing sent: {msg} Max-loss guard is OFF for this trade.",
+                                 oid)
+            if oid is None and not res.get("unresolved_close"):
+                return ml.finish(trigger_key, symbol, "FAILED",
+                                 f"Max loss {cap} close was refused: {msg} "
+                                 "Max-loss guard is OFF for this trade: check thinkorswim.", oid)
+            return ml.finish(trigger_key, symbol, "CHECK",
+                             f"Max loss {cap} close needs check: {msg} "
+                             "Max-loss guard is OFF for this trade: check thinkorswim.", oid)
+        except Exception as e:
+            log.exception("auto max loss failed for %s", symbol)
+            if not sending:
+                return ml.release(trigger_key, f"read failed: {type(e).__name__}")
+            if post_check:
+                return ml.finish(trigger_key, symbol, "CHECK",
+                                 f"Max loss close filled, could not verify remaining shares ({type(e).__name__}). "
+                                 "Check thinkorswim.", last_oid)
+            return ml.finish(trigger_key, symbol, "CHECK",
+                             f"Max loss close failed ({type(e).__name__}): it MAY have been sent. Check thinkorswim.")
+        finally:
+            self._send_lock.release()
+
     # ---- add shares ------------------------------------------------------------------------
 
     def add_shares(self, symbol: str, shares, mode: str, stop_mode: str, orders: list[dict],
@@ -4662,9 +4783,14 @@ class Trader:
         return {sym: {**c[0], "alts": c[1:]} for sym, c in cands.items()}
 
     def status(self) -> dict:
+        unres = self.unresolved_symbols()
+        limit, limit_err = limit_config()
         return {"armed": self.armed, "market_open": market_open(),
                 "blocked": bool(self.store.open_tickets()), "risk_choices": RISK_CHOICES,
-                "unresolved": self.unresolved_symbols()}
+                "unresolved": unres, "max_trade_loss": limit,
+                "max_trade_loss_error": limit_err, "max_loss_paused": None,
+                "max_loss_checks": self.max_loss.alerts(set(unres)),
+                "max_loss_done": self.max_loss.done_today(today_et())}
 
     def unresolved_symbols(self) -> list[str]:
         """Symbols whose latest close / partial / add (30 days) has no final outcome: what
